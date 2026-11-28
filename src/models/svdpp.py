@@ -40,10 +40,6 @@ def build_user_item_csr(user_items: List[np.ndarray], num_items: int) -> csr_mat
     """
     유저별 학습 아이템 리스트 [I(u_0), I(u_1), ...]를
     SciPy 희소 행렬(CSR)로 변환합니다.
-
-    [왜 CSR로 바꾸나요?]
-    미니배치에서 유저 ID 묶음 `unique_u`가 들어왔을 때, `csr[unique_u]`로 슬라이싱하면
-    C++ 수준의 속도로 `F.embedding_bag`에 바로 넣을 수 있는 (indices, offsets)를 얻습니다.
     """
     num_users = len(user_items)
     indptr = np.zeros(num_users + 1, dtype=np.int64)
@@ -55,6 +51,66 @@ def build_user_item_csr(user_items: List[np.ndarray], num_items: int) -> csr_mat
     indices = np.concatenate(chunks) if chunks and indptr[-1] > 0 else np.empty(0, dtype=np.int64)
     data = np.ones(len(indices), dtype=np.int8)
     return csr_matrix((data, indices, indptr), shape=(num_users, num_items))
+
+
+class GPUUserItemCSR:
+    """
+    유저별 학습 아이템 목록 I(u)를 GPU(VRAM)에 통째로 올려두고 관리하는 고속 구조체.
+
+    [학부생 참고 — 왜 이걸 따로 만들었나요?]
+    기존처럼 매 미니배치마다 `unique_u.cpu().numpy()` → `SciPy CSR 슬라이싱` → `.to(device)`를
+    반복하면 GPU가 매 배치마다 CPU를 기다리느라 멈추고(CPU 100%, GPU 30% 병목),
+    A100의 속도를 제대로 쓰지 못합니다.
+    이 클래스는 학습 시작 전에 CSR 배열을 GPU에 딱 1번만 올려두어
+    학습 루프 안에서 CPU↔GPU 통신을 완전히 제거합니다!
+    """
+
+    # 전체 상호작용 수가 이 값 이하(ML-100K, ML-1M, Amazon Music)면
+    # 매 배치 CPU 동기화 0회로 전체 유저 EmbeddingBag을 GPU에서 한 번에 계산하는 초고속 경로 사용
+    FULL_BAG_NNZ_LIMIT = 1_500_000
+
+    def __init__(self, user_csr: csr_matrix, device: torch.device) -> None:
+        self.num_users = user_csr.shape[0]
+        self.num_items = user_csr.shape[1]
+        self.nnz = int(user_csr.nnz)
+        self.device = device
+        self.use_full_bag = self.nnz <= self.FULL_BAG_NNZ_LIMIT
+
+        indptr_np = user_csr.indptr.astype(np.int64)
+        indices_np = user_csr.indices.astype(np.int64)
+        lengths_np = np.diff(indptr_np).astype(np.float32)
+        inv_sqrt_np = np.where(lengths_np > 0, 1.0 / np.sqrt(np.maximum(lengths_np, 1.0)), 0.0)
+
+        self.indptr = torch.from_numpy(indptr_np).to(device)        # (N + 1,)
+        self.offsets = self.indptr[:-1]                              # (N,)
+        self.indices = torch.from_numpy(indices_np).to(device)      # (nnz,)
+        self.inv_sqrt_len = torch.from_numpy(inv_sqrt_np).to(device)  # (N,)
+
+    def gather_sub_bag_gpu(self, user_ids: torch.Tensor):
+        """
+        대규모 데이터셋(ML-25M 등)용 순수 GPU CSR 슬라이싱.
+        SciPy(CPU)를 전혀 거치지 않고 GPU 텐서 연산만으로 (bag_indices, bag_offsets, inv_sqrt)를 추출합니다.
+        """
+        starts = self.indptr[user_ids]
+        ends = self.indptr[user_ids + 1]
+        lens = ends - starts
+        bag_offsets = torch.zeros_like(lens)
+        if len(lens) > 1:
+            bag_offsets[1:] = torch.cumsum(lens[:-1], dim=0)
+
+        total = int(lens.sum().item())
+        if total == 0:
+            empty_idx = torch.empty(0, dtype=torch.long, device=self.device)
+            return empty_idx, bag_offsets, self.inv_sqrt_len[user_ids]
+
+        # 각 유저의 시작 위치에서 0, 1, ..., len-1 만큼 오프셋을 더해 연속 인덱스 배열 생성
+        group_ids = torch.repeat_interleave(
+            torch.arange(len(user_ids), device=self.device), lens
+        )
+        within_pos = torch.arange(total, device=self.device) - bag_offsets[group_ids]
+        flat_pos = starts[group_ids] + within_pos
+        bag_indices = self.indices[flat_pos]
+        return bag_indices, bag_offsets, self.inv_sqrt_len[user_ids]
 
 
 class SVDPlusPlus(nn.Module):
@@ -101,68 +157,67 @@ class SVDPlusPlus(nn.Module):
         nn.init.normal_(self.item_factors.weight, mean=0.0, std=0.05)
         nn.init.normal_(self.item_implicit.weight, mean=0.0, std=0.05)
 
-    def _compute_implicit_for_unique_users(
+    def _compute_implicit_for_batch(
         self,
-        unique_users_np: np.ndarray,
-        user_csr: csr_matrix,
-        device: torch.device,
+        batch_u: torch.Tensor,
+        user_csr: csr_matrix | GPUUserItemCSR,
     ):
         """
-        미니배치에 등장한 고유 유저(unique_users_np)들의 암묵적 피드백 합
+        미니배치 유저들(batch_u)의 암묵적 피드백 항
           (1 / sqrt(|I(u)|)) * sum_{j ∈ I(u)} y_j
-        과 L2 정규화용 제곱합 sum_{j ∈ I(u)} ||y_j||_2^2 를 GPU에서 한 번에 계산합니다.
+        과 L2 정규화 항 sum_{j ∈ I(u)} ||y_j||_2^2 를 100% GPU에서 계산합니다.
         """
-        # SciPy CSR 슬라이싱으로 해당 유저들의 아이템 목록을 연속 배열로 추출
-        sub = user_csr[unique_users_np]
-        bag_indices = torch.from_numpy(sub.indices.astype(np.int64)).to(device)
-        bag_offsets = torch.from_numpy(sub.indptr[:-1].astype(np.int64)).to(device)
-
-        # 각 유저의 |I(u)| 계산 (0개일 때 나눗셈 오류 방지를 위해 clamp(min=1))
-        lengths = np.diff(sub.indptr).astype(np.float32)
-        inv_sqrt_len = torch.from_numpy(
-            np.where(lengths > 0, 1.0 / np.sqrt(np.maximum(lengths, 1.0)), 0.0)
-        ).to(device)
-
-        # F.embedding_bag: 각 유저 구간별 y_j 벡터를 모두 더함 → shape = (len(unique_u), d)
-        y_sum = F.embedding_bag(
-            bag_indices,
-            self.item_implicit.weight,
-            bag_offsets,
-            mode="sum",
+        device = batch_u.device
+        gpu_csr = (
+            user_csr
+            if isinstance(user_csr, GPUUserItemCSR)
+            else GPUUserItemCSR(user_csr, device)
         )
-        implicit_vec = y_sum * inv_sqrt_len.unsqueeze(1)  # 브로드캐스팅 곱셈
 
-        # L2 정규화 항: 각 유저 u에 속한 y_j들의 제곱 노름 합 sum_{j ∈ I(u)} ||y_j||_2^2
-        y_sq_norm_sum = F.embedding_bag(
+        if gpu_csr.use_full_bag:
+            # [초고속 경로] CPU 동기화(.item/.cpu) 0회!
+            # GPU에 올라간 전체 CSR로 1번에 EmbeddingBag을 계산한 뒤 batch_u 행만 인덱싱합니다.
+            # (PyTorch Autograd는 batch_u에 등장한 유저의 y_j에만 정확히 기울기를 전파합니다.)
+            all_y_sum = F.embedding_bag(
+                gpu_csr.indices,
+                self.item_implicit.weight,
+                gpu_csr.offsets,
+                mode="sum",
+            )
+            all_implicit = all_y_sum * gpu_csr.inv_sqrt_len.unsqueeze(1)
+            all_y_sq = F.embedding_bag(
+                gpu_csr.indices,
+                self.item_implicit.weight.pow(2).sum(dim=1, keepdim=True),
+                gpu_csr.offsets,
+                mode="sum",
+            ).squeeze(1)
+            return all_implicit[batch_u], all_y_sq[batch_u]
+
+        # [대규모 데이터셋 경로: ML-25M 등] 배치 내 unique 유저만 순수 GPU에서 추출
+        unique_u, inverse_idx = torch.unique(batch_u, return_inverse=True)
+        bag_indices, bag_offsets, inv_sqrt = gpu_csr.gather_sub_bag_gpu(unique_u)
+        y_sum = F.embedding_bag(
+            bag_indices, self.item_implicit.weight, bag_offsets, mode="sum"
+        )
+        implicit_unique = y_sum * inv_sqrt.unsqueeze(1)
+        y_sq_unique = F.embedding_bag(
             bag_indices,
             self.item_implicit.weight.pow(2).sum(dim=1, keepdim=True),
             bag_offsets,
             mode="sum",
         ).squeeze(1)
-
-        return implicit_vec, y_sq_norm_sum
+        return implicit_unique[inverse_idx], y_sq_unique[inverse_idx]
 
     def forward_batch(
         self,
         batch_u: torch.Tensor,
         batch_i: torch.Tensor,
-        user_csr: csr_matrix,
+        user_csr: csr_matrix | GPUUserItemCSR,
     ):
         """
         미니배치 (batch_u, batch_i)에 대해 예측 평점 r_hat과 샘플별 L2 정규화 항을 계산합니다.
         """
-        device = batch_u.device
-
-        # 배치 안에 같은 유저가 여러 번 나올 수 있으므로 unique 유저만 뽑아 EmbeddingBag 연산 최소화
-        unique_u, inverse_idx = torch.unique(batch_u, return_inverse=True)
-        unique_u_np = unique_u.detach().cpu().numpy()
-
-        implicit_unique, y_reg_unique = self._compute_implicit_for_unique_users(
-            unique_u_np, user_csr, device
-        )
-        # inverse_idx를 이용해 unique 결과를 원래 배치 순서로 복원 → shape = (B, d)
-        implicit_u = implicit_unique[inverse_idx]
-        y_reg_u = y_reg_unique[inverse_idx]
+        implicit_u, y_reg_u = self._compute_implicit_for_batch(batch_u, user_csr)
 
         # 임베딩 조회
         b_u = self.user_bias(batch_u).squeeze(1)       # (B,)
@@ -189,7 +244,7 @@ class SVDPlusPlus(nn.Module):
     def build_user_effective_vectors(
         self,
         user_ids: np.ndarray,
-        user_csr: csr_matrix,
+        user_csr: csr_matrix | GPUUserItemCSR,
         device: torch.device,
         chunk_size: int = 2048,
     ) -> torch.Tensor:
@@ -198,11 +253,16 @@ class SVDPlusPlus(nn.Module):
         미리 한 번에 계산합니다. (@torch.no_grad(): 추론 시 미분 그래프를 안 쌓아 메모리/속도 절약)
         """
         self.eval()
+        gpu_csr = (
+            user_csr
+            if isinstance(user_csr, GPUUserItemCSR)
+            else GPUUserItemCSR(user_csr, device)
+        )
         out_chunks: List[torch.Tensor] = []
         for start in range(0, len(user_ids), chunk_size):
             u_np = user_ids[start : start + chunk_size]
             u_t = torch.from_numpy(u_np.astype(np.int64)).to(device)
-            implicit_u, _ = self._compute_implicit_for_unique_users(u_np, user_csr, device)
+            implicit_u, _ = self._compute_implicit_for_batch(u_t, gpu_csr)
             p_u = self.user_factors(u_t)
             out_chunks.append(p_u + implicit_u)
         return torch.cat(out_chunks, dim=0)
@@ -291,6 +351,8 @@ def train_svdpp(
     ).to(device)
 
     user_csr = build_user_item_csr(user_train_items, num_items=num_items)
+    # CSR 구조를 학습 시작 전 GPU(VRAM)에 딱 1번만 올려두어 매 배치 CPU↔GPU 병목 제거!
+    gpu_csr = GPUUserItemCSR(user_csr, device)
 
     # 학습 데이터 텐서를 미리 GPU(A100)에 올려두어 매 에폭 CPU→GPU 복사 병목을 제거합니다.
     u_tensor = torch.from_numpy(train_users.astype(np.int64)).to(device)
@@ -310,8 +372,9 @@ def train_svdpp(
         # 매 에폭마다 학습 샘플 순서를 무작위로 섞음 (GPU 위에서 바로 randperm 생성)
         perm = torch.randperm(num_samples, device=device)
 
-        total_sq_err = 0.0
-        total_loss = 0.0
+        # 에폭 내 손실 누적도 GPU 스칼라 텐서로 유지해 매 배치 .item() 동기화 스톨 방지!
+        total_sq_err = torch.zeros((), device=device)
+        total_loss = torch.zeros((), device=device)
 
         for start in range(0, num_samples, batch_size):
             idx = perm[start : start + batch_size]
@@ -319,10 +382,10 @@ def train_svdpp(
             bi = i_tensor[idx]
             br = r_tensor[idx]
 
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
 
-            # 1. 순전파 (Forward Pass)
-            preds, reg_per_sample = model.forward_batch(bu, bi, user_csr)
+            # 1. 순전파 (Forward Pass — 100% GPU 연산)
+            preds, reg_per_sample = model.forward_batch(bu, bi, gpu_csr)
 
             # 2. 순수 SVD++ 손실 함수: 모든 유저에게 동일한 MSE (0.5 * e^2) + L2 정규화
             errors = br - preds
@@ -341,12 +404,13 @@ def train_svdpp(
                 torch.nn.utils.clip_grad_value_(model.parameters(), clip_value=grad_clip)
             optimizer.step()
 
-            total_sq_err += float(errors.detach().pow(2).sum().item())
-            total_loss += float(per_sample_obj.detach().sum().item())
+            total_sq_err = total_sq_err + errors.detach().pow(2).sum()
+            total_loss = total_loss + per_sample_obj.detach().sum()
 
         scheduler.step()
-        train_rmse = float(np.sqrt(total_sq_err / num_samples))
-        avg_loss = total_loss / num_samples
+        # 에폭이 끝날 때 딱 1번만 GPU → CPU로 스칼라 값 읽기
+        train_rmse = float(np.sqrt(total_sq_err.item() / num_samples))
+        avg_loss = float(total_loss.item() / num_samples)
         history.append({"epoch": epoch, "loss": avg_loss, "train_rmse": train_rmse})
 
         if verbose and (epoch == 1 or epoch % 5 == 0 or epoch == epochs):
@@ -356,4 +420,4 @@ def train_svdpp(
                 f"Loss={avg_loss:.4f} | Train RMSE={train_rmse:.4f} | Next LR={cur_lr:.5f}"
             )
 
-    return {"model": model, "user_csr": user_csr, "history": history}
+    return {"model": model, "user_csr": gpu_csr, "history": history}
