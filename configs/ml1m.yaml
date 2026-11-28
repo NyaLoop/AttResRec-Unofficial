@@ -36,7 +36,7 @@ model:
 
 attack:
   types: ["average", "random", "bandwagon"]
-  attack_sizes: [0.02, 0.06, 0.10, 0.14]
+  attack_sizes: [0.01, 0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.14]
   filler_size: 0.03
   num_target_items: 10
   target_selection: "random"

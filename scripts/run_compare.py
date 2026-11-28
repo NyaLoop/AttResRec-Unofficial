@@ -53,17 +53,19 @@ from src.utils.io import (
     set_seed,
 )
 
-# 비교할 모델 사양 정의 (순수 SVD++와 AttResRec 변형들)
+# 비교할 모델 사양 정의 (기본: 순수 SVD++ vs AttResRec)
+# ※ 논문의 Ablation Study(Table II: AttResRec-MSE, Table III: AttResRec-SGD)를
+#    추후 실행하고 싶으시면 아래 주석을 해제하시면 됩니다!
 MODEL_SPECS = {
     "SVD++": {"kind": "svdpp"},
-    "AttResRec-MSE": {"kind": "attresrec", "use_chl": False, "use_cw_sgd": True},
-    "AttResRec-SGD": {"kind": "attresrec", "use_chl": True, "use_cw_sgd": False},
+    # "AttResRec-MSE": {"kind": "attresrec", "use_chl": False, "use_cw_sgd": True},
+    # "AttResRec-SGD": {"kind": "attresrec", "use_chl": True, "use_cw_sgd": False},
     "AttResRec": {"kind": "attresrec", "use_chl": True, "use_cw_sgd": True},
 }
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="SVD++ vs AttResRec 일괄 비교 실험")
+    parser = argparse.ArgumentParser(description="SVD++ vs AttResRec 비교 실험")
     parser.add_argument("--config", type=str, default="configs/ml100k.yaml")
     parser.add_argument("--data_dir", type=str, default=None)
     parser.add_argument("--output_dir", type=str, default="outputs/compare")
@@ -71,14 +73,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--models",
         nargs="+",
-        default=["SVD++", "AttResRec-MSE", "AttResRec-SGD", "AttResRec"],
+        default=["SVD++", "AttResRec"],
+        # Ablation 포함 실행 시 위 MODEL_SPECS 주석 해제 후 아래처럼 사용:
+        # default=["SVD++", "AttResRec-MSE", "AttResRec-SGD", "AttResRec"],
         choices=list(MODEL_SPECS.keys()),
-        help="비교할 모델 목록 선택 (예: --models SVD++ AttResRec)",
+        help="비교할 모델 목록 선택 (기본: SVD++ AttResRec)",
     )
     parser.add_argument("--attack_types", nargs="+", default=None, help="공격 유형 덮어쓰기")
     parser.add_argument("--attack_sizes", nargs="+", type=float, default=None, help="공격 크기 덮어쓰기")
+    parser.add_argument("--filler_size", type=float, default=None, help="필러 크기 덮어쓰기 (예: 0.01, 0.03, 0.05, 0.07)")
     parser.add_argument("--num_targets", type=int, default=None, help="타겟 아이템 개수 덮어쓰기")
-    parser.add_argument("--epochs", type=int, default=None, help="에폭 수 덮어쓰기 (빠른 스모크 테스트용)")
+    parser.add_argument("--epochs", type=int, default=None, help="에폭 수 덮어쓰기")
     return parser.parse_args()
 
 
@@ -172,7 +177,7 @@ def main() -> None:
 
     attack_types = args.attack_types if args.attack_types else list(a_cfg["types"])
     attack_sizes = args.attack_sizes if args.attack_sizes else [float(x) for x in a_cfg["attack_sizes"]]
-    filler_size = float(a_cfg["filler_size"])
+    filler_size = args.filler_size if args.filler_size is not None else float(a_cfg["filler_size"])
     num_targets = args.num_targets if args.num_targets is not None else int(a_cfg["num_target_items"])
 
     ndcg_k = int(e_cfg["ndcg_k"])

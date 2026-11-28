@@ -28,10 +28,10 @@ credibility:
 
 model:
   latent_dim: 64
-  lr: 0.005                         # 대규모 배치에서는 안정성을 위해 0.003~0.007 조절
-  lr_decay: 0.9
-  reg_lambda: 0.015
-  epochs: 20
+  lr: 0.007                         # 논문 Section IV-D: 초기 학습률 γ = 0.007
+  lr_decay: 0.9                     # 논문 Section IV-D: 에폭당 감쇠 0.9
+  reg_lambda: 0.015                 # 논문 Section IV-C: 정규화 λ = 0.015
+  epochs: 25
   batch_size: 4096                  # A100 1장(40GB/80GB) 기준 고속 학습용 배치 크기
   loss_reduction: "sum"
   grad_clip: 5.0

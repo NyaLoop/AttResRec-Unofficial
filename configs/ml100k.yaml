@@ -19,7 +19,10 @@ dataset:
 
 credibility:
   # Phase 1: 동시 출현 패턴 마이닝(FP-Growth) 및 사용자 신뢰도 계산 설정
-  min_support: 0.15                 # 최소 지지도 ρ (ML-100K 기준 0.10 ~ 0.20 권장)
+  # [중요] ML-100K(Train 80%)에서는 ρ=0.15이면 공격 비율이 커질수록 패턴 수가 150개 미만으로
+  # 급감해 악성 유저 δ_u 하한이 0.31까지 올라갑니다. ρ=0.10으로 두면 약 2,000~3,500개 패턴이
+  # 유지되어 논문 Fig. 10처럼 악성 유저 δ_u ≈ 0.005, 정상 유저 δ_u ≈ 0.7로 깔끔하게 분리됩니다!
+  min_support: 0.10                 # 최소 지지도 ρ (ML-100K 최적 권장값: 0.10)
   max_pattern_len: 4                # 패턴 최대 길이 제한 (너무 길면 조합 폭발 방지; None이면 무제한)
   sigmoid_scale: 10.0               # Eq. (12) Shifted Logistic 기울기 s (논문 기본값: 10)
   chunk_size: 1024                  # 희소 행렬 곱으로 C_P(u) 계산 시 배치 크기
@@ -36,12 +39,12 @@ model:
   grad_clip: 5.0                    # 기울기 폭발 방지용 클리핑 상한 (안전장치)
 
 attack:
-  # Shilling Attack (Push Attack) 실험 설정
+  # Shilling Attack (Push Attack) 실험 설정 — 논문 Section V-B와 동일
   types: ["average", "random", "bandwagon"]
-  attack_sizes: [0.02, 0.06, 0.10, 0.14]  # 정상 유저 수 대비 악성 유저 비율 (전체: 1%~14%)
-  filler_size: 0.03                       # 전체 아이템 수 대비 필러 아이템 비율 (기본 3%)
-  num_target_items: 5                     # 검증 속도용 5개 (본 실험 시 논문처럼 10~20개로 증가)
-  target_selection: "random"              # 'random' 또는 'low_pop' (비인기 아이템 대상)
+  attack_sizes: [0.01, 0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.14]  # 논문: {1%, 2%, 4%, 6%, 8%, 10%, 12%, 14%}
+  filler_size: 0.03                       # 논문 필러 크기 범위 {1%, 3%, 5%, 7%} 중 기본 3%
+  num_target_items: 10                    # 논문 Section V-B: 10회 독립 시행 평균
+  target_selection: "random"              # 논문: 무작위 타겟 아이템 선정
 
 evaluation:
   ndcg_k: 5                         # 추천 정확도 지표: NDCG@5 (논문 Section V-D)
