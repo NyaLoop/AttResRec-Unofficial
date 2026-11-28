@@ -1,0 +1,39 @@
+# ==============================================================================
+# VESSL Run 설정 파일: Amazon Musical Instruments / ML-25M 본 실험 (A100 1장)
+# ------------------------------------------------------------------------------
+# 실행 방법:
+#   vessl run create -f vessl/run_experiment.yaml
+#
+# 대용량 데이터셋(Amazon Music, ML-25M)은 미리 VESSL Volume(/data)에 업로드 후
+# 마운트하여 실행하는 것을 권장합니다.
+# ==============================================================================
+
+name: attresrec-full-experiment-a100
+description: "AttResRec full benchmark on Amazon Music or ML-25M (1x A100)"
+
+resources:
+  cluster: vessl-aws-seoul          # 실제 VESSL 클러스터명으로 수정하세요
+  preset: gpu-a100-small            # 실제 A100 1장 프리셋명으로 수정하세요
+
+image: quay.io/vessl-ai/pytorch:2.1.2-cuda12.1-r5
+
+import:
+  /root/AttResRec-Neon: git://github.com/<YOUR_ID>/AttResRec-Neon.git
+  /data: volume://vessl-storage/attresrec-datasets
+
+export:
+  /output: volume://vessl-storage/attresrec-outputs/experiment
+
+run:
+  - workdir: /root/AttResRec-Neon
+    command: |
+      pip install --no-cache-dir -r requirements.txt
+      # Amazon Music 실행 예시 (ML-25M 실행 시 configs/ml25m.yaml, /data/ml-25m 으로 변경)
+      python scripts/run_compare.py \
+        --config configs/amazon_music.yaml \
+        --data_dir /data/amazon-music \
+        --output_dir /output \
+        --device cuda
+      python scripts/plot_results.py \
+        --input_dir /output \
+        --output_dir /output/figures

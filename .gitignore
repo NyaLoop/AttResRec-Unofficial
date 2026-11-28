@@ -1,0 +1,17 @@
+# 파이썬 캐시 및 가상환경
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 대용량 데이터셋 및 학습 결과물 (Git에는 코드만 올리고 데이터는 VESSL Volume 사용)
+datasets/
+outputs/
+
+# OS / IDE 설정 파일
+.DS_Store
+.vscode/
+.idea/
+
+# 논문 파일
+AttResRec.pdf

@@ -1,0 +1,49 @@
+# ==============================================================================
+# ML-100K 검증 및 빠른 실험용 설정 파일
+# ------------------------------------------------------------------------------
+# - 용도: 논문 구현이 정상 동작하는지 빠르게 확인 (SVD++ vs AttResRec 비교)
+# - 데이터 규모: 유저 943명, 영화 1,682편, 평점 100,000개 (1~5점 정수)
+# ==============================================================================
+
+seed: 42
+
+dataset:
+  name: "ml-100k"
+  data_dir: "datasets/ml-100k"      # 로컬/VESSL 경로 (CLI --data_dir 로 덮어쓰기 가능)
+  auto_download: true               # 파일이 없으면 GroupLens에서 자동 다운로드
+  test_ratio: 0.2                   # 유저별 평점의 20%를 테스트셋으로 분리
+  min_user_ratings: 5               # 필터링 기준 (ML-100K는 기본적으로 유저당 20개 이상)
+  min_item_ratings: 1
+  max_rating: 5.0                   # 평점 최댓값 (Push Attack 주입 평점 및 CHL 정규화 기준)
+  min_rating: 1.0                   # 평점 최솟값
+
+credibility:
+  # Phase 1: 동시 출현 패턴 마이닝(FP-Growth) 및 사용자 신뢰도 계산 설정
+  min_support: 0.15                 # 최소 지지도 ρ (ML-100K 기준 0.10 ~ 0.20 권장)
+  max_pattern_len: 4                # 패턴 최대 길이 제한 (너무 길면 조합 폭발 방지; None이면 무제한)
+  sigmoid_scale: 10.0               # Eq. (12) Shifted Logistic 기울기 s (논문 기본값: 10)
+  chunk_size: 1024                  # 희소 행렬 곱으로 C_P(u) 계산 시 배치 크기
+
+model:
+  # SVD++ 및 AttResRec 공통 하이퍼파라미터
+  latent_dim: 32                    # 잠재 벡터 차원 d (논문 MF 기본 20~64 범위)
+  lr: 0.007                         # 초기 학습률 γ (논문 Section IV-D: 0.007)
+  lr_decay: 0.9                     # 매 에폭마다 학습률 감쇠 비율 (논문: 0.9)
+  reg_lambda: 0.015                 # L2 정규화 계수 λ (논문 Section IV-C: 0.015)
+  epochs: 25                        # 전체 학습 에폭 수
+  batch_size: 512                   # GPU 미니배치 크기 (reduction='sum' 기준 256~1024 권장)
+  loss_reduction: "sum"             # 'sum'은 논문의 샘플별(Per-sample) SGD 스케일과 일치
+  grad_clip: 5.0                    # 기울기 폭발 방지용 클리핑 상한 (안전장치)
+
+attack:
+  # Shilling Attack (Push Attack) 실험 설정
+  types: ["average", "random", "bandwagon"]
+  attack_sizes: [0.02, 0.06, 0.10, 0.14]  # 정상 유저 수 대비 악성 유저 비율 (전체: 1%~14%)
+  filler_size: 0.03                       # 전체 아이템 수 대비 필러 아이템 비율 (기본 3%)
+  num_target_items: 5                     # 검증 속도용 5개 (본 실험 시 논문처럼 10~20개로 증가)
+  target_selection: "random"              # 'random' 또는 'low_pop' (비인기 아이템 대상)
+
+evaluation:
+  ndcg_k: 5                         # 추천 정확도 지표: NDCG@5 (논문 Section V-D)
+  hr_k: 10                          # 공격 저항성 지표: HR@10 (논문 Section V-D)
+  eval_batch_size: 256              # Top-K 순위 계산 시 한 번에 평가할 유저 수 (VRAM 절약)

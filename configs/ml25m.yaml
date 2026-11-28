@@ -1,0 +1,49 @@
+# ==============================================================================
+# MovieLens-25M (ML-25M) 실험 설정 파일 (ML-20M에도 동일 형식 적용 가능)
+# ------------------------------------------------------------------------------
+# - 논문 공식 데이터셋 #2 (Section V-A)
+# - 데이터 규모: 유저 162,541명, 영화 59,047편, 평점 25,000,095개
+# - 다운로드: https://grouplens.org/datasets/movielens/25m/
+#   (ratings.csv 파일을 datasets/ml-25m/ 에 배치)
+# ==============================================================================
+
+seed: 42
+
+dataset:
+  name: "ml-25m"
+  data_dir: "datasets/ml-25m"
+  auto_download: false              # 25M 파일은 용량이 크므로 VESSL Volume(/data)에 미리 업로드
+  test_ratio: 0.2
+  min_user_ratings: 20
+  min_item_ratings: 5
+  round_ratings_to_int: true        # 논문 Section V-A: 1~5점 정수 척도 (0.5 단위 반올림 옵션)
+  max_rating: 5.0
+  min_rating: 1.0
+
+credibility:
+  min_support: 0.20                 # 논문 Fig. 9(b) 최적값: ρ = 0.20 (0.16 ~ 0.24 탐색)
+  max_pattern_len: 4
+  sigmoid_scale: 10.0
+  chunk_size: 4096
+
+model:
+  latent_dim: 64
+  lr: 0.005                         # 대규모 배치에서는 안정성을 위해 0.003~0.007 조절
+  lr_decay: 0.9
+  reg_lambda: 0.015
+  epochs: 20
+  batch_size: 4096                  # A100 1장(40GB/80GB) 기준 고속 학습용 배치 크기
+  loss_reduction: "sum"
+  grad_clip: 5.0
+
+attack:
+  types: ["average", "random", "bandwagon"]
+  attack_sizes: [0.01, 0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.14]
+  filler_size: 0.01                 # ML-25M은 아이템 수가 매우 많으므로 1%부터 테스트 권장
+  num_target_items: 10
+  target_selection: "random"
+
+evaluation:
+  ndcg_k: 5
+  hr_k: 10
+  eval_batch_size: 512

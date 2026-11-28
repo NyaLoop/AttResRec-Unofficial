@@ -1,0 +1,47 @@
+# ==============================================================================
+# MovieLens-1M (ML-1M) 실험 설정 파일
+# ------------------------------------------------------------------------------
+# - 용도: ML-100K(10만)와 ML-25M(2,500만) 사이의 중간 규모 검증용
+# - 데이터 규모: 유저 6,040명, 영화 약 3,706편, 평점 1,000,209개 (1~5점 정수)
+# - 파일 형식: ml-1m.zip 내부의 ratings.dat ('::' 구분자) 자동 추출/로드 지원
+# ==============================================================================
+
+seed: 42
+
+dataset:
+  name: "ml-1m"
+  data_dir: "datasets/ml-1m"
+  auto_download: true               # ml-1m.zip(약 6MB) 자동 다운로드 및 ratings.dat 자동 추출
+  test_ratio: 0.2
+  min_user_ratings: 5
+  min_item_ratings: 1
+  max_rating: 5.0
+  min_rating: 1.0
+
+credibility:
+  min_support: 0.18                 # ML-1M은 밀도 ~4.5% (0.15 ~ 0.22 구간 권장)
+  max_pattern_len: 4
+  sigmoid_scale: 10.0
+  chunk_size: 2048
+
+model:
+  latent_dim: 32
+  lr: 0.007
+  lr_decay: 0.9
+  reg_lambda: 0.015
+  epochs: 25
+  batch_size: 1024                  # A100 1장 기준 빠른 학습
+  loss_reduction: "sum"
+  grad_clip: 5.0
+
+attack:
+  types: ["average", "random", "bandwagon"]
+  attack_sizes: [0.02, 0.06, 0.10, 0.14]
+  filler_size: 0.03
+  num_target_items: 10
+  target_selection: "random"
+
+evaluation:
+  ndcg_k: 5
+  hr_k: 10
+  eval_batch_size: 512
