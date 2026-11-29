@@ -44,4 +44,4 @@ attack:
 evaluation:
   ndcg_k: 5
   hr_k: 10
-  eval_batch_size: 512
+  eval_batch_size: 2048

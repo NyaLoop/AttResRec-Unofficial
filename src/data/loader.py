@@ -58,33 +58,35 @@ class RatingDataset:
     min_rating: float
 
     # 학습용 평점 데이터 (1차원 NumPy 배열; 길이는 모두 동일하게 train 평점 개수)
+    ## 각 인덱스마다 유저가 평가한 아이템, 아이템을 평가한 유저들이 들어간다...?
+    ## Rating은...점수별로 아이템을 분류? 한 것 같다.
+    ## user, item, rating 열을 각각 행렬로 옮겨준것이다.
     train_users: np.ndarray     # int64, 값 범위 [0, num_users - 1]
     train_items: np.ndarray     # int64, 값 범위 [0, num_items - 1]
     train_ratings: np.ndarray   # float32, 값 범위 [min_rating, max_rating]
 
     # 테스트용 평점 데이터 (NDCG@5 계산 등에 사용)
+    ## 그냥 여기엔 테스트용(점수 내는 용도)의 아이템, 유저, raring을 모았다.
     test_users: np.ndarray      # int64
     test_items: np.ndarray      # int64
     test_ratings: np.ndarray    # float32
 
     # 각 유저가 학습 데이터에서 평가한 아이템 리스트: I_train(u)
     # SVD++의 암묵적 피드백 항(sum_{j in I(u)} y_j)과 패턴 마이닝에 사용됩니다.
-
-    # 각 행이 유저가 상호작용한 0~item-1까지의 아이템 평점 행렬?
+    ## 각 행이 유저가 상호작용한 0~item-1까지의 아이템 ID가 들어간다
     user_train_items: List[np.ndarray]
 
     # 각 유저가 전체(학습+테스트)에서 평가한 아이템 집합: I(u)
     # 논문 Section V-B: 타겟 아이템 i^T와 상호작용 기록이 없는 유저만 평가 유저로 사용
-    # 0번 유저부터 마지막 유저까지 어떤 아이템과 상호작용하였는지
+    ## 0번 유저부터 마지막 유저까지 어떤 아이템과 상호작용하였는지 들어있는 행렬
     user_all_items: List[Set[int]]
 
     # 테스트 유저별 {아이템ID: 실제평점} 딕셔너리 (NDCG@5 계산 속도 향상용)
-
-    # Dict[User ID, {Item ID: Item Rate}]
+    ## Dict[User ID, {Item ID: Item Rate}] 인 것 같다
     user_test_ratings: Dict[int, Dict[int, float]]
 
-    # total   : 전체 데이터 크기
-    # density : 전체 데이터 / (유저 * 아이템)의 비율...?
+    ## total   : 전체 데이터 크기
+    ## density : 전체 유저*아이템 행렬에서 채워진 부분의 비율...?
     def summary(self) -> str:
         """데이터셋 크기와 희소성(밀도)을 한눈에 볼 수 있는 요약 문자열을 반환합니다."""
         total = len(self.train_ratings) + len(self.test_ratings)
@@ -96,7 +98,7 @@ class RatingDataset:
         )
 
 
-# 이 부분은 그냥 있으면 좋은 것 ML-100K가 있으면 작동을 안한다.
+## 이 부분은 그냥 있으면 좋은 것 ML-100K가 있으면 작동을 안한다.
 def _extract_file_from_zip(zip_path: Path, target_filename: str, dest_path: Path) -> Path:
     """
     .zip 압축 파일 내부에서 원하는 파일(예: 'ratings.csv' 또는 'u.data')만 찾아
@@ -110,30 +112,38 @@ def _extract_file_from_zip(zip_path: Path, target_filename: str, dest_path: Path
        디스크 용량과 시간을 크게 절약할 수 있습니다.
     """
     dest_path.parent.mkdir(parents=True, exist_ok=True)
+    ## 'r'은 읽기 전용으로 열기
     with zipfile.ZipFile(zip_path, "r") as zf:
         # zip 내부 경로 예시: 'ml-25m/ratings.csv' 또는 'ratings.csv'
         # macOS가 자동으로 넣는 '__MACOSX/' 숨김 폴더는 제외합니다.
         matched_member = None
+        ## zf.namelist는 zip 파일 안쪽의 모든 dir, file들의 이름을 리스트로 가져온다.
         for member in zf.namelist():
+            ## Mac용 MACOSX는 제외
             if "__MACOSX" in member or member.endswith("/"):
                 continue
+            ## 원하는 파일을 찾았다면 저장 후 for문 종료
+            ## Path(member).name은 경로가 A/B/C.csv 여도 그냥 C.csv로 저장시키는 그런 함수인거 같다
             if Path(member).name == target_filename:
                 matched_member = member
                 break
 
+        ## 만약 다 찾았는데 없다면 오류를 띄운다.
         if matched_member is None:
             raise FileNotFoundError(
                 f"압축 파일({zip_path}) 안에서 '{target_filename}'을 찾지 못했습니다.\n"
                 f"포함된 파일 목록: {zf.namelist()[:10]}"
             )
 
+        ## 찾은 후 해당 부분만 .open()으로 열어주고, dest_path("wb") == Path 위치에 ("wb" << w: 쓰기, b: 바이너리)로 원하는 위치에 write 모드를 연다 
+        ## 이후 shutil.copyfileobj()를 이용해서 파일을 복사시킨다.
         print(f"[압축 해제] {zip_path.name} → '{matched_member}' 추출 중...")
         with zf.open(matched_member) as src, dest_path.open("wb") as dst:
             shutil.copyfileobj(src, dst)
         print(f"[완료] 추출 완료: {dest_path}")
     return dest_path
 
-
+## 원하는 데이터셋이 있나 확인하는 함수
 def _find_or_prepare_file(
     data_dir: Path,
     target_filename: str,
@@ -148,22 +158,26 @@ def _find_or_prepare_file(
       4) 위 셋 다 없고 auto_download=True면 GroupLens에서 자동 다운로드 후 필요 시 압축 해제
     """
     # 1) 바로 경로에 있는 경우
+    ## 원하는 위치에 데이터 파일이 바로 있는 경우
     direct_path = data_dir / target_filename
     if direct_path.exists():
         return direct_path
 
     # 2) 수동으로 zip을 풀어서 하위 폴더(예: datasets/ml-25m/ml-25m/ratings.csv)에 있는 경우
+    ## 위치 아래에 zip을 풀어서 폴더 안에 데이터 파일이 있는 경우
     nested_path = data_dir / dataset_name / target_filename
     if nested_path.exists():
         return nested_path
 
     # 3) 폴더 안에 .zip 파일이 이미 놓여 있는 경우 (예: ml-25m.zip, ml-20m.zip, ml-100k.zip)
+    ## 폴더 안에 zip만 있는 경우
     zip_candidates = [data_dir / f"{dataset_name}.zip"] + sorted(data_dir.glob("*.zip"))
     existing_zip = next((z for z in zip_candidates if z.exists()), None)
     if existing_zip is not None:
         return _extract_file_from_zip(existing_zip, target_filename, direct_path)
 
     # 4) 파일이 전혀 없고 auto_download=True인 경우 공식 URL에서 자동 다운로드
+    ## 파일은 없지만 auto_download를 켜놓았으면 아래 if문을 작동
     url = MOVIELENS_URLS.get(dataset_name)
     if auto_download and url is not None:
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -179,12 +193,14 @@ def _find_or_prepare_file(
             print(f"[완료] 저장 위치: {direct_path}")
             return direct_path
 
+    ## 만약 원하는 데이터 파일 or .zip이 없다면 오류를 내뱉는다.
     raise FileNotFoundError(
         f"{dataset_name}의 '{target_filename}' 또는 '.zip' 파일을 찾을 수 없습니다 ({data_dir}).\n"
         f"파일을 배치하거나 config에서 auto_download: true 로 설정해 주세요."
     )
 
 
+## ML-100k부터 ML-25M, amazon-music까지 데이터셋을 전처리 하는 과정
 def _read_raw_dataframe(
     dataset_name: str,
     data_dir: Path,
@@ -256,35 +272,36 @@ def _read_raw_dataframe(
         found = next((p for p in candidates if p.exists()), None)
 
         # 혹시 사용자가 Amazon 파일을 .zip으로 묶어 올려둔 경우도 자동 압축 해제 지원
-        if found is None:
-            zips = sorted(data_dir.glob("*.zip"))
-            if zips:
-                for target_name in ("Musical_Instruments_5.json.gz", "Musical_Instruments_5.json", "ratings.csv"):
-                    try:
-                        found = _extract_file_from_zip(zips[0], target_name, data_dir / target_name)
-                        break
-                    except FileNotFoundError:
-                        continue
-
-        if found is None:
-            raise FileNotFoundError(
-                f"Amazon Musical Instruments 파일을 찾을 수 없습니다 ({data_dir}).\n"
-                "Musical_Instruments_5.json.gz (또는 .json / .csv / .zip)을 배치해 주세요."
-            )
-
-        if found.suffix == ".csv":
-            df = pd.read_csv(found)
-            # 다양한 CSV 컬럼명에 유연하게 대응
-            col_map = {}
-            for c in df.columns:
-                cl = c.lower()
-                if cl in ("userid", "reviewerid", "user"):
-                    col_map[c] = "user"
-                elif cl in ("itemid", "asin", "item"):
-                    col_map[c] = "item"
-                elif cl in ("rating", "overall"):
-                    col_map[c] = "rating"
-            return df.rename(columns=col_map)[["user", "item", "rating"]]
+        ## 이럴 일을 없으니 주석 처리 해버림
+        # if found is None:
+        #     zips = sorted(data_dir.glob("*.zip"))
+        #     if zips:
+        #         for target_name in ("Musical_Instruments_5.json.gz", "Musical_Instruments_5.json", "ratings.csv"):
+        #             try:
+        #                 found = _extract_file_from_zip(zips[0], target_name, data_dir / target_name)
+        #                 break
+        #             except FileNotFoundError:
+        #                 continue
+        #
+        # if found is None:
+        #     raise FileNotFoundError(
+        #         f"Amazon Musical Instruments 파일을 찾을 수 없습니다 ({data_dir}).\n"
+        #         "Musical_Instruments_5.json.gz (또는 .json / .csv / .zip)을 배치해 주세요."
+        #     )
+        #
+        # if found.suffix == ".csv":
+        #     df = pd.read_csv(found)
+        #     # 다양한 CSV 컬럼명에 유연하게 대응
+        #     col_map = {}
+        #     for c in df.columns:
+        #         cl = c.lower()
+        #         if cl in ("userid", "reviewerid", "user"):
+        #             col_map[c] = "user"
+        #         elif cl in ("itemid", "asin", "item"):
+        #             col_map[c] = "item"
+        #         elif cl in ("rating", "overall"):
+        #             col_map[c] = "rating"
+        #     return df.rename(columns=col_map)[["user", "item", "rating"]]
 
         # .json.gz 또는 .json (JSON Lines: 1줄에 리뷰 JSON 1개) 읽기
         opener = gzip.open if found.suffix == ".gz" else open
@@ -299,31 +316,32 @@ def _read_raw_dataframe(
         raise ValueError(f"지원하지 않는 데이터셋 이름입니다: {dataset_name}")
 
 
-def _filter_k_core(
-    df: pd.DataFrame,
-    min_user_ratings: int,
-    min_item_ratings: int,
-) -> pd.DataFrame:
-    """
-    평점 수가 너무 적은 유저/아이템을 반복 제거(k-core 필터링)합니다.
-    유저를 지우면 어떤 아이템의 평점 수가 줄어들 수 있으므로, 더 이상 변하지 않을 때까지 반복합니다.
-    """
-    if min_user_ratings <= 1 and min_item_ratings <= 1:
-        return df
-
-    prev_len = -1
-    cur = df
-    while len(cur) != prev_len:
-        prev_len = len(cur)
-        if min_user_ratings > 1:
-            u_counts = cur["user"].value_counts()
-            valid_u = u_counts[u_counts >= min_user_ratings].index
-            cur = cur[cur["user"].isin(valid_u)]
-        if min_item_ratings > 1:
-            i_counts = cur["item"].value_counts()
-            valid_i = i_counts[i_counts >= min_item_ratings].index
-            cur = cur[cur["item"].isin(valid_i)]
-    return cur
+## 이 부분은 논문에 나오지 않은거라 일단 주석처리
+# def _filter_k_core(
+#     df: pd.DataFrame,
+#     min_user_ratings: int,
+#     min_item_ratings: int,
+# ) -> pd.DataFrame:
+#     """
+#     평점 수가 너무 적은 유저/아이템을 반복 제거(k-core 필터링)합니다.
+#     유저를 지우면 어떤 아이템의 평점 수가 줄어들 수 있으므로, 더 이상 변하지 않을 때까지 반복합니다.
+#     """
+#     if min_user_ratings <= 1 and min_item_ratings <= 1:
+#         return df
+#
+#     prev_len = -1
+#     cur = df
+#     while len(cur) != prev_len:
+#         prev_len = len(cur)
+#         if min_user_ratings > 1:
+#             u_counts = cur["user"].value_counts()
+#             valid_u = u_counts[u_counts >= min_user_ratings].index
+#             cur = cur[cur["user"].isin(valid_u)]
+#         if min_item_ratings > 1:
+#             i_counts = cur["item"].value_counts()
+#             valid_i = i_counts[i_counts >= min_item_ratings].index
+#             cur = cur[cur["item"].isin(valid_i)]
+#     return cur
 
 
 def load_dataset(
@@ -333,93 +351,140 @@ def load_dataset(
     """
     설정 파일(configs/*.yaml)을 바탕으로 데이터셋을 불러오고 전처리·분할을 완료합니다.
     """
+    ## cfg["경로"]로 *.yaml 파일 안쪽의 데이터를 가져온다
+    ## ds_cfg("key", 기본 값)으로 yaml 값을 안전하게 가져온다.
     ds_cfg = cfg["dataset"]
     name = ds_cfg["name"]
+    ## override 값이 있으면 덮어쓰고, 아니면 기존 yaml에서 위치 가져오기
     data_dir = Path(data_dir_override if data_dir_override else ds_cfg["data_dir"])
     auto_download = ds_cfg.get("auto_download", True)
     test_ratio = float(ds_cfg.get("test_ratio", 0.2))
+    ## 가장 적은 유저의 평가 수(유저가 준 평가 수) : 5, 가장 적은 아이템의 평가 수(아이템에 있는 평가 수) : 1
     min_user_ratings = int(ds_cfg.get("min_user_ratings", 5))
     min_item_ratings = int(ds_cfg.get("min_item_ratings", 1))
     max_rating = float(ds_cfg.get("max_rating", 5.0))
     min_rating = float(ds_cfg.get("min_rating", 1.0))
+    ## 소수점 평점 int로 바꿀지 여부
     round_to_int = bool(ds_cfg.get("round_ratings_to_int", False))
     seed = int(cfg.get("seed", 42))
 
     # 1. 원본 데이터 읽기
+    ## 위에 있는 함수이다.
+    ## 이걸 이용해서 ML-?? or Amazon 데이터를 data_dir에 가져온다.
     df = _read_raw_dataframe(name, data_dir, auto_download=auto_download)
 
     # 같은 (user, item) 쌍이 중복 기록된 경우 마지막 평점만 남김
+    ## 그 중 중복인 것은 drop_duplicates()로 지워준다.(pandas 행렬이다)
     df = df.drop_duplicates(subset=["user", "item"], keep="last")
 
     # 논문 Section V-A는 1~5 정수 평점을 가정하므로, ML-25M의 0.5 단위 평점을 옵션으로 반올림 가능
+    ## 만약 반올림 변수가 True이면 
+    ## "rating" 부분의 모든 부분을 .astype(float)으로 실수로 변경 후
+    ## rint()로 가까운 정수로 반올림 해준다. 그리고
+    ## clip으로 최소 min_rating, 최대 max_rating으로 맞춰준다.
     if round_to_int:
         df["rating"] = np.clip(np.rint(df["rating"].astype(float)), min_rating, max_rating)
 
     # 2. 최소 상호작용 수 필터링
-    df = _filter_k_core(df, min_user_ratings=min_user_ratings, min_item_ratings=min_item_ratings)
+    ## 아래 이 부분 주석처리해서 사용하지 않음
+    # df = _filter_k_core(df, min_user_ratings=min_user_ratings, min_item_ratings=min_item_ratings)
 
     # 3. ID 재매핑 (예: 문자열 'A2B3C' 또는 띄엄띄엄 있는 숫자 → 0, 1, 2, ..., N-1)
     # PyTorch nn.Embedding(num_users, d)는 0부터 시작하는 연속된 정수 인덱스를 요구합니다!
+    ## factorize()를 이용해서 user 부분을 정수로 변환 후 정렬
+    ## ex) ID = [10, 30, 12] 이라면 10=0, 12=1, 30=2 으로 바꾼 후 ID = [0, 2, 1]로 바꿔준다.
+    ## 이후 item 순서로도 정렬한다.
+    ## 전체 유저수와 아이템수는 마지막 인덱스+1 이 된다.
     user_codes, _ = pd.factorize(df["user"], sort=True)
     item_codes, _ = pd.factorize(df["item"], sort=True)
     num_users = int(user_codes.max()) + 1
     num_items = int(item_codes.max()) + 1
 
+    ## 모든 유저와 아이템의 인덱스들을 int 타입으로 변환한다.
+    ## 점수 같은 경우는 그냥 to_numpy()로 인덱스는 다 빼고 점수만 남긴다.
     users = user_codes.astype(np.int64)
     items = item_codes.astype(np.int64)
     ratings = df["rating"].to_numpy(dtype=np.float32)
 
     # 4. 유저별 층화 분할 (Stratified Train/Test Split)
     # 모든 유저가 학습 데이터에 최소 1개 이상 남도록 유저마다 test_ratio만큼 떼어냅니다.
+    ## seed 값 저장
     rng = np.random.default_rng(seed)
 
     # 유저 ID 기준으로 정렬해 각 유저의 평점 인덱스 구간을 O(N log N)으로 빠르게 찾음
+    ## mergesort로 유저들을 정렬하고 인덱스 위치를 반환한다.
     order = np.argsort(users, kind="mergesort")
+    ## 이후 정렬된 인덱스를 가지고 정렬된 user, item, rating을 만든다
     u_sorted = users[order]
     i_sorted = items[order]
     r_sorted = ratings[order]
 
     # np.unique(..., return_index=True)로 각 유저가 시작되는 위치(boundaries)를 구함
+    ## 유저별로 시작위치를 정해준다.
+    ## ex) 1,1,1,2,3,3 이라면 return_index는 1:0, 2:3, 3:4 이렇게 인덱스를 주는 듯하다.
+    ## return_count로는 몇개가 나왔는지 알려준다.
     _, start_idx, counts = np.unique(u_sorted, return_index=True, return_counts=True)
 
+    ## 테스트 행렬을 만든다
+    ## is_test는 0(False)으로 채워진 행렬을 전체 평점수(현재 평가된 약 10만개)만큼 만든다.
     is_test = np.zeros(len(u_sorted), dtype=bool)
+    ## zip을 써서 같은 인덱스 위치의 것들을 가져온다.
+    ## 유저당(start) 몇개의 인덱스(cnt)가 있는지 for문을 돌려서 확인한다.
     for start, cnt in zip(start_idx, counts):
         if cnt < 2:
             # 평점이 1개뿐인 유저는 학습에만 넣음
             continue
+        ## test 세트를 만든다(2개에 0.2이면 0.4이니 최소 1개이상 만들어야해서 max())
         n_test = max(1, int(round(cnt * test_ratio)))
-        n_test = min(n_test, cnt - 1)  # 학습에 최소 1개는 반드시 남김
+        ## 학습에 최소 1개는 반드시 남김, cnt만큼 test가 생길 수 있어서 넣은 부분
+        n_test = min(n_test, cnt - 1)  
+        ## cnt중 test 갯수만큼 뽑는다.
         chosen = rng.choice(cnt, size=n_test, replace=False)
+        ## 뽑은 위치들을 True로 바꿔서 test_set를 만든다.
         is_test[start + chosen] = True
 
+    ## ~(not)으로 test를 False 나머지를 True(즉, 학습용 데이터로 바꿈)
     train_mask = ~is_test
+    ## 이제 정렬된 유저, 아이템, 평점을 train_mask로 분류해준다.
     train_users = u_sorted[train_mask]
     train_items = i_sorted[train_mask]
     train_ratings = r_sorted[train_mask]
 
+    ## 테스트용은 is_test로 따로 만들어준다.
     test_users = u_sorted[is_test]
     test_items = i_sorted[is_test]
     test_ratings = r_sorted[is_test]
 
     # 5. 유저별 학습 아이템 배열 I_train(u), 전체 아이템 집합 I(u), 테스트 평점 사전 구축
+    ## 유저는   List[List]로 유저당 아이템 ID를 다 저장
+    ## 아이템은 List[Set()]으로 유저당 어떤 아이템을 평가했나 저장
+    ## 점수는   Dict{int, Dict{int, float}}으로 유저당 {아이템: 점수}를 저장한다.(아마?)
     user_train_lists: List[List[int]] = [[] for _ in range(num_users)]
     user_all_items: List[Set[int]] = [set() for _ in range(num_users)]
     user_test_ratings: Dict[int, Dict[int, float]] = {}
 
+    ## 위에 만들어놓은 구조에 유저, 아이템, rating을 입력한다.
+    ## 여기 for문은 학습용 유저 데이터 저장 + 모든 유저당 어떤 아이템을 평가했는지도 저장
     for u, i in zip(train_users, train_items):
         u_int, i_int = int(u), int(i)
         user_train_lists[u_int].append(i_int)
         user_all_items[u_int].add(i_int)
 
+    ## 이 부분은 테스트 케이스 저장
+    ## + 유저당 아이템도 저장, 유저당 테스트용 데이터도 저장
     for u, i, r in zip(test_users, test_items, test_ratings):
         u_int, i_int, r_flt = int(u), int(i), float(r)
         user_all_items[u_int].add(i_int)
+        ## 만약 테스트 케이스에 없다면 비어있는 걸 넣는다, 비어있는 dict가 없다면 error가 나기 때문이다.
         if u_int not in user_test_ratings:
             user_test_ratings[u_int] = {}
+        ## 빈 배열 생성 후 추가해준다.
         user_test_ratings[u_int][i_int] = r_flt
 
+    ## 학습용 유저가 점수 준 아이템들도 저장
     user_train_items = [np.array(lst, dtype=np.int64) for lst in user_train_lists]
 
+    ## 위에서 구한거 싹 다 리턴
     return RatingDataset(
         name=name,
         num_users=num_users,
@@ -452,16 +517,21 @@ def select_target_items(
     - strategy == 'low_pop': 평점 수가 하위 50%인 비인기 아이템 중에서 선택
       (Push Attack은 현실에서 인기 없는 상품을 억지로 끌어올리는 데 주로 쓰임)
     """
+    ## seed 값 저장
     rng = np.random.default_rng(seed)
 
     # 각 아이템이 학습 데이터에서 몇 번 평가되었는지 카운트
+    ## minlength로 아예 안나온 아이템도 0으로 넣어서 최소 길이를 맞추어준다
     item_counts = np.bincount(dataset.train_items, minlength=dataset.num_items)
 
     # 최소 1명 이상이 평가했으면서도, 미평가 유저가 절반 이상 남아있는 아이템을 후보로 사용
+    ## 튜플로 반환해서 [0]을 쓰는 것이다.
     valid_items = np.where(
         (item_counts >= 1) & (item_counts <= int(dataset.num_users * 0.5))
     )[0]
 
+    ## 조건에 맞는 아이템이 아예 없으면 그냥 0~len(num_items)-1 array로 만들어버린다.
+    ## 모든 아이템을 후보로 삼는다.
     if len(valid_items) == 0:
         valid_items = np.arange(dataset.num_items)
 
@@ -471,6 +541,9 @@ def select_target_items(
         if len(low_pop) >= num_targets:
             valid_items = low_pop
 
+    ## 타겟의 갯수와 아이템들 중 최솟값으로 선택
     k = min(num_targets, len(valid_items))
+    ## 이후 아이템들 중 k개를 선택한다.
     chosen = rng.choice(valid_items, size=k, replace=False)
+    ## 그걸 list로 변환 후 보내기
     return [int(x) for x in chosen]

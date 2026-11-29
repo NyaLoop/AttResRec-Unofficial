@@ -34,7 +34,7 @@ model:
   lr_decay: 0.9                     # 매 에폭마다 학습률 감쇠 비율 (논문: 0.9)
   reg_lambda: 0.015                 # L2 정규화 계수 λ (논문 Section IV-C: 0.015)
   epochs: 25                        # 전체 학습 에폭 수
-  batch_size: 512                   # GPU 미니배치 크기 (reduction='sum' 기준 256~1024 권장)
+  batch_size: 1024                   # GPU 미니배치 크기 (reduction='sum' 기준 256~1024 권장, 기존 512였다.)
   loss_reduction: "sum"             # 'sum'은 논문의 샘플별(Per-sample) SGD 스케일과 일치
   grad_clip: 5.0                    # 기울기 폭발 방지용 클리핑 상한 (안전장치)
 
@@ -49,4 +49,4 @@ attack:
 evaluation:
   ndcg_k: 5                         # 추천 정확도 지표: NDCG@5 (논문 Section V-D)
   hr_k: 10                          # 공격 저항성 지표: HR@10 (논문 Section V-D)
-  eval_batch_size: 256              # Top-K 순위 계산 시 한 번에 평가할 유저 수 (VRAM 절약)
+  eval_batch_size: 1024             # A100 기준: ML-100K 전체(943명)를 GPU 행렬곱 1번에 평가!
