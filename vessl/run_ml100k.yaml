@@ -1,16 +1,16 @@
 # ==============================================================================
-# VESSL Run 설정 파일: ML-100K 검증 및 SVD++ vs AttResRec 비교 (A100 1장)
+# VESSL Run 설정 파일: ML-100K (SVD++ vs AttResRec) 원클릭 자동 실행 (A100 1장)
 # ------------------------------------------------------------------------------
 # 실행 방법:
 #   vessl run create -f vessl/run_ml100k.yaml
 #
 # 사용 전 수정할 항목:
 #   1. resources.cluster / resources.preset: 본인 VESSL 계정의 A100 프리셋 이름
-#   2. import의 GitHub 저장소 주소 (<YOUR_ID>) 및 VESSL Volume 경로
+#   2. run 명령의 <YOUR_ID> / <YOUR_REPO>: 본인 Public GitHub 주소
 # ==============================================================================
 
 name: attresrec-ml100k-a100
-description: "AttResRec vs SVD++ verification on ML-100K using 1x A100"
+description: "AttResRec vs SVD++ on ML-100K (1x A100)"
 
 resources:
   cluster: vessl-aws-seoul          # 실제 VESSL 클러스터명으로 수정하세요
@@ -18,27 +18,16 @@ resources:
 
 image: quay.io/vessl-ai/pytorch:2.1.2-cuda12.1-r5
 
-import:
-  /root/AttResRec-Neon: git://github.com/<YOUR_ID>/AttResRec-Neon.git
-  # ML-100K는 auto_download=true로 자동 다운로드되므로 Volume이 없어도 실행 가능합니다.
-  # 미리 올려둔 데이터셋 Volume이 있다면 아래 주석을 해제하세요:
-  # /data: volume://vessl-storage/attresrec-datasets
-
+# 학습이 끝나면 /output 폴더의 CSV·그래프를 영구 스토리지로 자동 내보내기
 export:
   /output: volume://vessl-storage/attresrec-outputs/ml100k
 
 run:
-  - workdir: /root/AttResRec-Neon
+  - workdir: /root
     command: |
+      git clone https://github.com/<YOUR_ID>/AttResRec-Neon.git
+      cd AttResRec-Neon
       pip install --no-cache-dir -r requirements.txt
-      echo "=== 1. 논문 Fig. 3 단위 테스트 ==="
-      python scripts/test_toy_example.py
-      echo "=== 2. SVD++ vs AttResRec (+ Ablation) 비교 실험 ==="
-      python scripts/run_compare.py \
-        --config configs/ml100k.yaml \
-        --output_dir /output \
-        --device cuda
-      echo "=== 3. 결과 그래프 생성 ==="
-      python scripts/plot_results.py \
-        --input_dir /output \
-        --output_dir /output/figures
+      chmod +x run.sh
+      DEVICE=cuda OUT_DIR=/output ./run.sh test
+      DEVICE=cuda OUT_DIR=/output ./run.sh ml100k

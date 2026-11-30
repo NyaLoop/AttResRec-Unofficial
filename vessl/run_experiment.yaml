@@ -1,5 +1,5 @@
 # ==============================================================================
-# VESSL Run 설정 파일: Amazon Musical Instruments / ML-25M 본 실험 (A100 1장)
+# VESSL Run 설정 파일: ML-1M / Amazon Music / ML-25M 본 실험 (A100 1장)
 # ------------------------------------------------------------------------------
 # 실행 방법:
 #   vessl run create -f vessl/run_experiment.yaml
@@ -9,7 +9,7 @@
 # ==============================================================================
 
 name: attresrec-full-experiment-a100
-description: "AttResRec full benchmark on Amazon Music or ML-25M (1x A100)"
+description: "AttResRec vs SVD++ full benchmark (1x A100)"
 
 resources:
   cluster: vessl-aws-seoul          # 실제 VESSL 클러스터명으로 수정하세요
@@ -18,22 +18,19 @@ resources:
 image: quay.io/vessl-ai/pytorch:2.1.2-cuda12.1-r5
 
 import:
-  /root/AttResRec-Neon: git://github.com/<YOUR_ID>/AttResRec-Neon.git
   /data: volume://vessl-storage/attresrec-datasets
 
 export:
   /output: volume://vessl-storage/attresrec-outputs/experiment
 
 run:
-  - workdir: /root/AttResRec-Neon
+  - workdir: /root
     command: |
+      git clone https://github.com/<YOUR_ID>/AttResRec-Neon.git
+      cd AttResRec-Neon
       pip install --no-cache-dir -r requirements.txt
-      # Amazon Music 실행 예시 (ML-25M 실행 시 configs/ml25m.yaml, /data/ml-25m 으로 변경)
-      python scripts/run_compare.py \
-        --config configs/amazon_music.yaml \
-        --data_dir /data/amazon-music \
-        --output_dir /output \
-        --device cuda
-      python scripts/plot_results.py \
-        --input_dir /output \
-        --output_dir /output/figures
+      chmod +x run.sh
+      # 원하는 데이터셋 1개만 주석 해제해서 실행하세요!
+      # DEVICE=cuda OUT_DIR=/output/ml1m ./run.sh ml1m
+      DEVICE=cuda DATA_DIR=/data/amazon-music OUT_DIR=/output/amazon ./run.sh amazon
+      # DEVICE=cuda DATA_DIR=/data/ml-25m OUT_DIR=/output/ml25m ./run.sh ml25m
