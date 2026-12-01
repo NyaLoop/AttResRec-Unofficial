@@ -15,7 +15,9 @@ src/data/loader.py — 데이터셋 다운로드, 전처리, Train/Test 분할 �
 
 from __future__ import annotations
 
+import array
 import gzip
+import io
 import json
 import shutil
 import urllib.request
@@ -200,11 +202,144 @@ def _find_or_prepare_file(
     )
 
 
+def _find_amazon_file(data_dir: Path) -> Path:
+    """
+    Amazon 리뷰 데이터 파일(.json.gz / .json / .csv)을 찾습니다.
+    - data_dir이 파일 경로 자체라면 그대로 사용합니다.
+    - 디렉터리라면 알려진 파일명 → 임의의 *.json.gz → *.json 순으로 탐색합니다.
+    """
+    if data_dir.is_file():
+        return data_dir
+
+    if data_dir.is_dir():
+        candidates = [
+            data_dir / "Musical_Instruments_5.json.gz",
+            data_dir / "Musical_Instruments_5.json",
+            data_dir / "All_Amazon_Review_5.json.gz",
+            data_dir / "All_Amazon_Review_5.json",
+            data_dir / "ratings.csv",
+        ]
+        found = next((p for p in candidates if p.is_file()), None)
+        if found is not None:
+            return found
+
+        json_gz_files = sorted(p for p in data_dir.glob("*.json.gz") if p.is_file())
+        if json_gz_files:
+            return json_gz_files[0]
+
+        json_files = sorted(p for p in data_dir.glob("*.json") if p.is_file())
+        if json_files:
+            return json_files[0]
+
+    raise FileNotFoundError(
+        f"Amazon 리뷰 데이터 파일(.json.gz / .json / ratings.csv)을 찾을 수 없습니다 ({data_dir}).\n"
+        "All_Amazon_Review_5.json.gz 또는 Musical_Instruments_5.json.gz 등의 파일을 배치하거나 "
+        "data_dir / DATA_DIR 경로를 확인해 주세요."
+    )
+
+
+def _read_amazon_json_lines(
+    file_path: Path,
+    max_rows: Optional[int] = None,
+) -> pd.DataFrame:
+    """
+    Amazon JSON Lines(.json.gz 또는 .json) 파일을 스트리밍 방식으로 메모리 효율적으로 읽습니다.
+    - 문자열 ID(reviewerID/user_id, asin/parent_asin)를 읽으면서 즉시 정수 ID로 매핑하여
+      대용량 파일(예: 24GB All_Amazon_Review_5.json.gz)에서도 메모리 사용량을 크게 줄입니다.
+    - Amazon 2014/2018 포맷(reviewerID, asin, overall)과
+      Amazon 2023 포맷(user_id, parent_asin/asin, rating)을 모두 지원합니다.
+    """
+    is_gzip = file_path.suffix.lower() == ".gz"
+    user_map: Dict[str, int] = {}
+    item_map: Dict[str, int] = {}
+    user_arr = array.array("i")
+    item_arr = array.array("i")
+    rating_arr = array.array("f")
+    skipped = 0
+    log_interval = 5_000_000
+
+    print(f"[로더] Amazon JSON 파일 읽는 중: {file_path}" + (f" (max_rows={max_rows:,})" if max_rows else ""))
+
+    raw_stream = gzip.open(file_path, "rb") if is_gzip else file_path.open("rb")
+    try:
+        with io.BufferedReader(raw_stream, buffer_size=1024 * 1024) as f:
+            for line in f:
+                if not line or line.isspace():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    skipped += 1
+                    continue
+
+                user_key = rec.get("reviewerID")
+                if user_key is None:
+                    user_key = rec.get("user_id") if "user_id" in rec else rec.get("user")
+
+                item_key = rec.get("asin")
+                if item_key is None:
+                    item_key = rec.get("parent_asin") if "parent_asin" in rec else rec.get("item")
+
+                rating_val = rec.get("overall")
+                if rating_val is None:
+                    rating_val = rec.get("rating")
+
+                if user_key is None or item_key is None or rating_val is None:
+                    skipped += 1
+                    continue
+
+                uid = user_map.get(user_key)
+                if uid is None:
+                    uid = len(user_map)
+                    user_map[user_key] = uid
+
+                iid = item_map.get(item_key)
+                if iid is None:
+                    iid = len(item_map)
+                    item_map[item_key] = iid
+
+                user_arr.append(uid)
+                item_arr.append(iid)
+                rating_arr.append(float(rating_val))
+
+                n_loaded = len(user_arr)
+                if n_loaded % log_interval == 0:
+                    print(
+                        f"  ... {n_loaded:,}개 리뷰 로드 완료 "
+                        f"(유저 {len(user_map):,}명, 아이템 {len(item_map):,}개)"
+                    )
+                if max_rows is not None and n_loaded >= max_rows:
+                    break
+    finally:
+        raw_stream.close()
+
+    if len(user_arr) == 0:
+        raise ValueError(
+            f"'{file_path}'에서 유효한 (reviewerID/user_id, asin/parent_asin, overall/rating) 레코드를 찾지 못했습니다."
+        )
+
+    if skipped > 0:
+        print(f"[로더 경고] 파싱 불가 또는 필수 필드 누락 레코드 {skipped:,}건을 건너뛰었습니다.")
+    print(
+        f"[로더] {file_path.name} 로드 완료: {len(user_arr):,}개 리뷰 "
+        f"(유저 {len(user_map):,}명, 아이템 {len(item_map):,}개)"
+    )
+
+    return pd.DataFrame(
+        {
+            "user": np.frombuffer(user_arr, dtype=np.int32),
+            "item": np.frombuffer(item_arr, dtype=np.int32),
+            "rating": np.frombuffer(rating_arr, dtype=np.float32),
+        }
+    )
+
+
 ## ML-100k부터 ML-25M, amazon-music까지 데이터셋을 전처리 하는 과정
 def _read_raw_dataframe(
     dataset_name: str,
     data_dir: Path,
     auto_download: bool = True,
+    max_rows: Optional[int] = None,
 ) -> pd.DataFrame:
     """
     데이터셋 이름에 따라 원본 파일을 읽어 표준 컬럼 ['user', 'item', 'rating'] DataFrame으로 반환합니다.
@@ -261,56 +396,25 @@ def _read_raw_dataframe(
         ).rename(columns={"userId": "user", "movieId": "item"})
         return df
 
-    elif name == "amazon-music":
-        # UCSD Amazon v2는 보통 .zip이 아니라 .json.gz (gzip 단일 파일 압축)로 배포됩니다.
-        # 파이썬 기본 `gzip.open`으로 압축을 풀지 않고 메모리에서 바로 읽을 수 있습니다!
-        candidates = [
-            data_dir / "Musical_Instruments_5.json.gz",
-            data_dir / "Musical_Instruments_5.json",
-            data_dir / "ratings.csv",
-        ]
-        found = next((p for p in candidates if p.exists()), None)
+    elif name in ("amazon-music", "amazon", "amazon-all", "amazon-review"):
+        # UCSD Amazon 리뷰 데이터셋(.json.gz / .json / .csv)을 자동 탐색해 스트리밍 로드합니다.
+        found = _find_amazon_file(data_dir)
 
-        # 혹시 사용자가 Amazon 파일을 .zip으로 묶어 올려둔 경우도 자동 압축 해제 지원
-        ## 이럴 일을 없으니 주석 처리 해버림
-        # if found is None:
-        #     zips = sorted(data_dir.glob("*.zip"))
-        #     if zips:
-        #         for target_name in ("Musical_Instruments_5.json.gz", "Musical_Instruments_5.json", "ratings.csv"):
-        #             try:
-        #                 found = _extract_file_from_zip(zips[0], target_name, data_dir / target_name)
-        #                 break
-        #             except FileNotFoundError:
-        #                 continue
-        #
-        # if found is None:
-        #     raise FileNotFoundError(
-        #         f"Amazon Musical Instruments 파일을 찾을 수 없습니다 ({data_dir}).\n"
-        #         "Musical_Instruments_5.json.gz (또는 .json / .csv / .zip)을 배치해 주세요."
-        #     )
-        #
-        # if found.suffix == ".csv":
-        #     df = pd.read_csv(found)
-        #     # 다양한 CSV 컬럼명에 유연하게 대응
-        #     col_map = {}
-        #     for c in df.columns:
-        #         cl = c.lower()
-        #         if cl in ("userid", "reviewerid", "user"):
-        #             col_map[c] = "user"
-        #         elif cl in ("itemid", "asin", "item"):
-        #             col_map[c] = "item"
-        #         elif cl in ("rating", "overall"):
-        #             col_map[c] = "rating"
-        #     return df.rename(columns=col_map)[["user", "item", "rating"]]
+        if found.suffix.lower() == ".csv":
+            df = pd.read_csv(found, nrows=max_rows)
+            col_map = {}
+            for c in df.columns:
+                cl = c.lower()
+                if cl in ("userid", "reviewerid", "user_id", "user"):
+                    col_map[c] = "user"
+                elif cl in ("itemid", "asin", "parent_asin", "item"):
+                    col_map[c] = "item"
+                elif cl in ("rating", "overall"):
+                    col_map[c] = "rating"
+            return df.rename(columns=col_map)[["user", "item", "rating"]]
 
-        # .json.gz 또는 .json (JSON Lines: 1줄에 리뷰 JSON 1개) 읽기
-        opener = gzip.open if found.suffix == ".gz" else open
-        rows = []
-        with opener(found, "rt", encoding="utf-8") as f:
-            for line in f:
-                rec = json.loads(line)
-                rows.append((rec["reviewerID"], rec["asin"], float(rec["overall"])))
-        return pd.DataFrame(rows, columns=["user", "item", "rating"])
+        # .json.gz 또는 .json (JSON Lines: 1줄에 리뷰 JSON 1개) 스트리밍 읽기
+        return _read_amazon_json_lines(found, max_rows=max_rows)
 
     else:
         raise ValueError(f"지원하지 않는 데이터셋 이름입니다: {dataset_name}")
@@ -366,12 +470,14 @@ def load_dataset(
     min_rating = float(ds_cfg.get("min_rating", 1.0))
     ## 소수점 평점 int로 바꿀지 여부
     round_to_int = bool(ds_cfg.get("round_ratings_to_int", False))
+    max_rows_cfg = ds_cfg.get("max_rows", None)
+    max_rows = int(max_rows_cfg) if max_rows_cfg is not None else None
     seed = int(cfg.get("seed", 42))
 
     # 1. 원본 데이터 읽기
     ## 위에 있는 함수이다.
     ## 이걸 이용해서 ML-?? or Amazon 데이터를 data_dir에 가져온다.
-    df = _read_raw_dataframe(name, data_dir, auto_download=auto_download)
+    df = _read_raw_dataframe(name, data_dir, auto_download=auto_download, max_rows=max_rows)
 
     # 같은 (user, item) 쌍이 중복 기록된 경우 마지막 평점만 남김
     ## 그 중 중복인 것은 drop_duplicates()로 지워준다.(pandas 행렬이다)

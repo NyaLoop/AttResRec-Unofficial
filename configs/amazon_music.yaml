@@ -4,15 +4,16 @@
 # - 논문 공식 데이터셋 #1 (Section V-A)
 # - 데이터 규모: 유저 27,530명, 아이템 10,620개, 평점 231,392개 (매우 희소)
 # - 다운로드: https://cseweb.ucsd.edu/~jmcauley/datasets/amazon_v2/
-#   (Musical_Instruments_5.json.gz 파일을 datasets/amazon-music/ 에 배치)
+#   (All_Amazon_Review_5.json.gz 또는 Musical_Instruments_5.json.gz 등 .json.gz 파일을 datasets/ 에 배치)
 # ==============================================================================
 
 seed: 42
 
 dataset:
   name: "amazon-music"
-  data_dir: "datasets/amazon-music"
+  data_dir: "datasets"              # 파일 경로 직접 지정(예: datasets/All_Amazon_Review_5.json.gz) 또는 디렉터리 지정 가능
   auto_download: false              # Amazon 데이터는 직접 받아 VESSL Volume(/data)에 배치 권장
+  # max_rows: 200000                # 대용량 .json.gz 빠른 테스트/샘플링 시 주석 해제
   test_ratio: 0.2
   min_user_ratings: 5
   min_item_ratings: 5
