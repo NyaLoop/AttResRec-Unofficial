@@ -254,7 +254,7 @@ def evaluate_ranking_metrics(
         total_seen = int(lens.sum().item())
         if total_seen > 0:
             row_idx = torch.repeat_interleave(
-                torch.arange(batch_u_t.numel(), device=device), lens
+                torch.arange(batch_u_t.numel(), device=device), lens, output_size=total_seen
             )
             offsets = torch.zeros_like(lens)
             if lens.numel() > 1:

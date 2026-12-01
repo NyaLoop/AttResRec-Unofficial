@@ -93,22 +93,25 @@ class GPUUserItemCSR:
     학습 루프 안에서 CPU↔GPU 통신을 완전히 제거합니다!
     """
 
-    # 유저 수와 전체 상호작용 수가 모두 작은 데이터셋(예: ML-100K: 943명, 8만 건)에서는
-    # 배치당 거의 모든 유저가 등장하므로 전체 유저 EmbeddingBag 1회 계산이 유리합니다.
-    # 반면 유저 수가 많은 데이터셋(Amazon Music: 2.7만 명+, ML-25M: 16만 명+)은
-    # 배치 내 unique 유저만 모으는 sub-bag 경로가 메모리 대역폭·역전파 atomicAdd를 5~30배 절약합니다.
-    FULL_BAG_NNZ_LIMIT = 200_000
-    FULL_BAG_MAX_USERS = 4_096
+    # CUDA(A100 등 2TB/s HBM)에서는 nnz <= 200만(ML-100K, Amazon Music 전체 공격 포함)까지
+    # CPU-GPU 동기화(.item/torch.unique) 0회인 full-bag 경로가 batch_size=4096에서 훨씬 빠릅니다.
+    # 반면 CPU 환경이나 ML-25M(2,000만+ nnz)에서는 sub-bag 경로가 메모리 대역폭을 크게 절약합니다.
+    CUDA_FULL_BAG_NNZ_LIMIT = 2_000_000
+    CPU_FULL_BAG_NNZ_LIMIT = 200_000
+    CPU_FULL_BAG_MAX_USERS = 4_096
 
     def __init__(self, user_csr: csr_matrix, device: torch.device) -> None:
         self.num_users = user_csr.shape[0]
         self.num_items = user_csr.shape[1]
         self.nnz = int(user_csr.nnz)
         self.device = device
-        self.use_full_bag = (
-            self.nnz <= self.FULL_BAG_NNZ_LIMIT
-            and self.num_users <= self.FULL_BAG_MAX_USERS
-        )
+        if device.type == "cuda":
+            self.use_full_bag = self.nnz <= self.CUDA_FULL_BAG_NNZ_LIMIT
+        else:
+            self.use_full_bag = (
+                self.nnz <= self.CPU_FULL_BAG_NNZ_LIMIT
+                and self.num_users <= self.CPU_FULL_BAG_MAX_USERS
+            )
 
         indptr_np = user_csr.indptr.astype(np.int64)
         indices_np = user_csr.indices.astype(np.int64)
@@ -137,9 +140,9 @@ class GPUUserItemCSR:
             empty_idx = torch.empty(0, dtype=torch.long, device=self.device)
             return empty_idx, bag_offsets, self.inv_sqrt_len[user_ids]
 
-        # 각 유저의 시작 위치에서 0, 1, ..., len-1 만큼 오프셋을 더해 연속 인덱스 배열 생성
+        # output_size=total을 명시해 repeat_interleave 내부의 중복 CUDA 동기화(.item())를 제거합니다.
         group_ids = torch.repeat_interleave(
-            torch.arange(len(user_ids), device=self.device), lens
+            torch.arange(len(user_ids), device=self.device), lens, output_size=total
         )
         within_pos = torch.arange(total, device=self.device) - bag_offsets[group_ids]
         flat_pos = starts[group_ids] + within_pos

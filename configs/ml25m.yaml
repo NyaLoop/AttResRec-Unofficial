@@ -33,7 +33,7 @@ model:
   lr_decay: 0.9                     # 논문 Section IV-D: 에폭당 감쇠 0.9
   reg_lambda: 0.015                 # 논문 Section IV-C: 정규화 λ = 0.015
   epochs: 25
-  batch_size: 2048                  # 배치 내 중복 아이템 충돌 완화 + A100 고속 유지
+  batch_size: 4096                  # 16만 유저 대비 배치당 유저 중복 극소화 + A100 고속 유지
   loss_reduction: "sum"
   grad_clip: null                   # 논문 Eq. (17)~(21) 준수: 인위적 그래디언트 클리핑 미사용
 
