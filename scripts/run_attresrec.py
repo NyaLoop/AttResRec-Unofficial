@@ -6,7 +6,6 @@ scripts/run_attresrec.py — AttResRec 단독 학습 및 방어 성능 실험 �
 run_svdpp.py와 완전히 동일한 데이터/공격 조건에서 AttResRec을 단독 실행하여:
   1. Phase 1에서 정상 유저 vs 악성 유저의 신뢰도 δ_u가 어떻게 갈리는지 직접 확인
   2. CHL + CW-SGD가 Prediction Shift(PS)와 HR@10을 얼마나 낮추는지 확인
-  3. --no_chl / --no_cw_sgd 옵션으로 Ablation 모델(AttResRec-MSE, AttResRec-SGD)도 개별 실행 가능
 
 실행 예시:
   python scripts/run_attresrec.py --config configs/ml100k.yaml --attack_type average --attack_size 0.10
@@ -48,8 +47,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--filler_size", type=float, default=None)
     parser.add_argument("--min_support", type=float, default=None, help="최소 지지도 ρ 덮어쓰기")
     parser.add_argument("--num_targets", type=int, default=None)
-    parser.add_argument("--no_chl", action="store_true", help="CHL 대신 MSE 사용 (AttResRec-MSE)")
-    parser.add_argument("--no_cw_sgd", action="store_true", help="CW-SGD 대신 일반 SGD 사용 (AttResRec-SGD)")
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
     return parser.parse_args()
 
@@ -61,13 +58,7 @@ def main() -> None:
     set_seed(seed)
     device = resolve_device(args.device)
 
-    use_chl = not args.no_chl
-    use_cw_sgd = not args.no_cw_sgd
-    model_name = (
-        "AttResRec"
-        if (use_chl and use_cw_sgd)
-        else ("AttResRec-MSE" if use_cw_sgd else ("AttResRec-SGD" if use_chl else "SVD++"))
-    )
+    model_name = "AttResRec"
     print(f"[환경] Model = {model_name} | Device = {device} | Config = {args.config}")
 
     dataset = load_dataset(cfg, data_dir_override=args.data_dir)
@@ -125,8 +116,6 @@ def main() -> None:
         batch_size=int(m_cfg["batch_size"]),
         loss_reduction=str(m_cfg.get("loss_reduction", "sum")),
         grad_clip=float(m_cfg["grad_clip"]) if m_cfg.get("grad_clip") is not None else None,
-        use_chl=use_chl,
-        use_cw_sgd=use_cw_sgd,
         device=device,
         seed=seed,
         verbose=True,
@@ -193,8 +182,6 @@ def main() -> None:
             batch_size=int(m_cfg["batch_size"]),
             loss_reduction=str(m_cfg.get("loss_reduction", "sum")),
             grad_clip=float(m_cfg["grad_clip"]) if m_cfg.get("grad_clip") is not None else None,
-            use_chl=use_chl,
-            use_cw_sgd=use_cw_sgd,
             device=device,
             seed=seed,
             verbose=False,

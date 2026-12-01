@@ -37,8 +37,6 @@ from src.utils.io import ensure_dir
 MODEL_STYLES = {
     "AttResRec": {"color": "#D62728", "marker": "s", "linewidth": 2.2},
     "SVD++": {"color": "#1F77B4", "marker": "o", "linewidth": 1.8},
-    "AttResRec-MSE": {"color": "#2CA02C", "marker": "^", "linewidth": 1.6, "linestyle": "--"},
-    "AttResRec-SGD": {"color": "#FF7F0E", "marker": "D", "linewidth": 1.6, "linestyle": ":"},
 }
 
 

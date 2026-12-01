@@ -1,18 +1,16 @@
 """
 ================================================================================
-scripts/run_compare.py — SVD++ vs AttResRec (+ Ablation) 일괄 비교 벤치마크
+scripts/run_compare.py — SVD++ vs AttResRec 일괄 비교 벤치마크
 --------------------------------------------------------------------------------
 동일한 데이터 분할, 동일한 타겟 아이템, 동일한 악성 유저 프로필 위에서
-아래 4개 모델을 한 번에 공정 비교하고 CSV/JSON/신뢰도 분포(.npz)를 저장합니다:
-  1. SVD++         : 순수 Extended SVD (src/models/svdpp.py)
-  2. AttResRec-MSE : CW-SGD만 적용, CHL 대신 MSE (논문 Table II Ablation)
-  3. AttResRec-SGD : CHL만 적용, CW-SGD 대신 일반 SGD (논문 Table III Ablation)
-  4. AttResRec     : CHL + CW-SGD 전체 제안 모델 (src/models/attresrec.py)
+아래 2개 모델을 공정 비교하고 CSV/JSON/신뢰도 분포(.npz)를 저장합니다:
+  1. SVD++     : 순수 Extended SVD (src/models/svdpp.py)
+  2. AttResRec : CHL + CW-SGD 전체 제안 모델 (src/models/attresrec.py)
 
 [속도 최적화 설계]
 - 각 모델의 Before-Attack (Clean) 기준 모델은 맨 처음에 딱 1번만 학습해서 재사용합니다.
-- 각 (attack_type, attack_size, target_item) 조합에서 Phase 1 신뢰도 δ_u도 딱 1번만 계산해
-  AttResRec / AttResRec-MSE / AttResRec-SGD 3개 모델이 공유합니다.
+- 각 (attack_type, attack_size, target_item) 조합에서 CSR 행렬과 Phase 1 신뢰도 δ_u를
+  1회만 계산하고 멀티워커 GPU로 병렬 실행합니다.
 
 실행 예시:
   python scripts/run_compare.py --config configs/ml100k.yaml --output_dir outputs/ml100k
@@ -55,12 +53,10 @@ from src.utils.io import (
     set_seed,
 )
 
-# 비교할 모델 사양 정의 (논문 메인 비교 SVD++ vs AttResRec + Table II/III Ablation 2종 포함)
+# 비교할 모델 사양 정의 (SVD++ vs AttResRec)
 MODEL_SPECS = {
     "SVD++": {"kind": "svdpp"},
-    "AttResRec-MSE": {"kind": "attresrec", "use_chl": False, "use_cw_sgd": True},
-    "AttResRec-SGD": {"kind": "attresrec", "use_chl": True, "use_cw_sgd": False},
-    "AttResRec": {"kind": "attresrec", "use_chl": True, "use_cw_sgd": True},
+    "AttResRec": {"kind": "attresrec"},
 }
 
 
@@ -73,9 +69,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--models",
         nargs="+",
-        default=["SVD++", "AttResRec-MSE", "AttResRec-SGD", "AttResRec"],
+        default=["SVD++", "AttResRec"],
         choices=list(MODEL_SPECS.keys()),
-        help="비교할 모델 목록 선택 (기본: SVD++ AttResRec-MSE AttResRec-SGD AttResRec)",
+        help="비교할 모델 목록 선택 (기본: SVD++ AttResRec)",
     )
     parser.add_argument("--attack_types", nargs="+", default=None, help="공격 유형 덮어쓰기")
     parser.add_argument("--attack_sizes", nargs="+", type=float, default=None, help="공격 크기 덮어쓰기")
@@ -188,8 +184,6 @@ def _train_by_spec(
             batch_size=int(m_cfg["batch_size"]),
             loss_reduction=str(m_cfg.get("loss_reduction", "sum")),
             grad_clip=grad_clip,
-            use_chl=bool(spec["use_chl"]),
-            use_cw_sgd=bool(spec["use_cw_sgd"]),
             device=device,
             seed=seed,
             verbose=verbose,

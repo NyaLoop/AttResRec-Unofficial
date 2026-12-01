@@ -19,11 +19,6 @@ src/models/attresrec.py — AttResRec 모델 (CHL + CW-SGD, PyTorch GPU 구현)
      데이터 손실 항에만 `delta_u.detach()`를 곱해 `delta_u * L_{δ_u}`를 역전파하면
      Autograd가 정확히 `δ_u * (∂L_{δ_u}/∂θ)`를 계산해 줍니다!
      반면 L2 정규화 항 `0.5 * λ * ||θ||^2`에는 `delta_u`를 곱하지 않아 Eq. (17)~(21)과 100% 일치합니다.
-
-[Ablation 옵션 (논문 Section V-E-3, V-E-4 재현용)]
-- use_chl=True,  use_cw_sgd=True  → 완전한 AttResRec
-- use_chl=False, use_cw_sgd=True  → AttResRec-MSE (CHL 대신 MSE 사용, Table II)
-- use_chl=True,  use_cw_sgd=False → AttResRec-SGD (CW-SGD 대신 일반 SGD 사용, Table III)
 ================================================================================
 """
 
@@ -298,20 +293,13 @@ def train_attresrec(
     batch_size: int = 256,
     loss_reduction: str = "sum",
     grad_clip: Optional[float] = None,
-    use_chl: bool = True,
-    use_cw_sgd: bool = True,
     device: Optional[torch.device] = None,
     seed: int = 42,
     verbose: bool = True,
     precomputed_csr: Optional[GPUUserItemCSR | csr_matrix] = None,
 ) -> Dict[str, object]:
     """
-    AttResRec (및 Ablation 변형 모델) 학습 함수.
-
-    변형 모델 매핑:
-      - use_chl=True,  use_cw_sgd=True  → AttResRec (논문 전체 제안 모델)
-      - use_chl=False, use_cw_sgd=True  → AttResRec-MSE (CHL 효과 검증용 Ablation)
-      - use_chl=True,  use_cw_sgd=False → AttResRec-SGD (CW-SGD 효과 검증용 Ablation)
+    AttResRec (CHL + CW-SGD) 학습 함수.
     """
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -321,15 +309,7 @@ def train_attresrec(
         torch.cuda.manual_seed_all(seed)
         torch.backends.cuda.matmul.allow_tf32 = True
 
-    # 로그 출력용 모델 이름 자동 결정
-    if use_chl and use_cw_sgd:
-        tag = "AttResRec"
-    elif (not use_chl) and use_cw_sgd:
-        tag = "AttResRec-MSE"
-    elif use_chl and (not use_cw_sgd):
-        tag = "AttResRec-SGD"
-    else:
-        tag = "AttResRec-Plain(SVD++)"
+    tag = "AttResRec"
 
     global_mean = float(np.mean(train_ratings))
     model = AttResRec(
@@ -388,19 +368,16 @@ def train_attresrec(
             preds, reg_per_sample, delta_u = model.forward_batch(bu, bi, gpu_csr)
             errors = br - preds  # Eq. (14): e_{u,i} = r_{u,i} - r_hat_{u,i}
 
-            # 2. Phase 2: 손실 함수 선택 (CHL vs MSE)
-            if use_chl:
-                base_loss = credibility_aware_huber_loss(
-                    errors=errors,
-                    delta_u=delta_u,
-                    max_rating=max_rating,
-                )
-            else:
-                base_loss = 0.5 * errors.pow(2)
+            # 2. Phase 2: Credibility-Aware Huber Loss (Eq. 13)
+            base_loss = credibility_aware_huber_loss(
+                errors=errors,
+                delta_u=delta_u,
+                max_rating=max_rating,
+            )
 
-            # 3. Phase 3: 최적화 가중치 선택 (CW-SGD vs 일반 SGD)
-            # Eq. (17)~(21): 데이터 손실 기울기에만 δ_u를 곱하고, L2 정규화에는 곱하지 않음!
-            weighted_data_loss = delta_u.detach() * base_loss if use_cw_sgd else base_loss
+            # 3. Phase 3: Credibility-Weighted SGD (Eq. 17~21)
+            # 데이터 손실 기울기에만 δ_u를 곱하고, L2 정규화에는 곱하지 않음!
+            weighted_data_loss = delta_u.detach() * base_loss
             per_sample_obj = weighted_data_loss + half_reg * reg_per_sample
             loss = per_sample_obj.sum() if use_sum else per_sample_obj.mean()
 
