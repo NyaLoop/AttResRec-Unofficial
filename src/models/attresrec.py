@@ -37,7 +37,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 from scipy.sparse import csr_matrix
 
-from src.models.svdpp import GPUUserItemCSR, build_user_item_csr
+from src.models.svdpp import (
+    GPUUserItemCSR,
+    _clip_grad_value_fast,
+    _make_sgd_optimizer,
+    build_user_item_csr,
+)
 
 
 def credibility_aware_huber_loss(
@@ -138,35 +143,36 @@ class AttResRec(nn.Module):
             else GPUUserItemCSR(user_csr, device)
         )
 
+        y_weight = self.item_implicit.weight
+        y_sq_col = y_weight.pow(2).sum(dim=1, keepdim=True)
+        y_aug = torch.cat([y_weight, y_sq_col], dim=1)
+
         if gpu_csr.use_full_bag:
-            all_y_sum = F.embedding_bag(
+            if gpu_csr.nnz == 0:
+                z_imp = torch.zeros((batch_u.shape[0], self.latent_dim), dtype=y_weight.dtype, device=device)
+                z_reg = torch.zeros((batch_u.shape[0],), dtype=y_weight.dtype, device=device)
+                return z_imp, z_reg
+            all_bag = F.embedding_bag(
                 gpu_csr.indices,
-                self.item_implicit.weight,
+                y_aug,
                 gpu_csr.offsets,
                 mode="sum",
             )
-            all_implicit = all_y_sum * gpu_csr.inv_sqrt_len.unsqueeze(1)
-            all_y_sq = F.embedding_bag(
-                gpu_csr.indices,
-                self.item_implicit.weight.pow(2).sum(dim=1, keepdim=True),
-                gpu_csr.offsets,
-                mode="sum",
-            ).squeeze(1)
-            return all_implicit[batch_u], all_y_sq[batch_u]
+            bag_u = all_bag[batch_u]
+            implicit_u = bag_u[:, :-1] * gpu_csr.inv_sqrt_len[batch_u].unsqueeze(1)
+            return implicit_u, bag_u[:, -1]
 
         unique_u, inverse_idx = torch.unique(batch_u, return_inverse=True)
         bag_indices, bag_offsets, inv_sqrt = gpu_csr.gather_sub_bag_gpu(unique_u)
-        y_sum = F.embedding_bag(
-            bag_indices, self.item_implicit.weight, bag_offsets, mode="sum"
-        )
-        implicit_unique = y_sum * inv_sqrt.unsqueeze(1)
-        y_sq_unique = F.embedding_bag(
-            bag_indices,
-            self.item_implicit.weight.pow(2).sum(dim=1, keepdim=True),
-            bag_offsets,
-            mode="sum",
-        ).squeeze(1)
-        return implicit_unique[inverse_idx], y_sq_unique[inverse_idx]
+        if bag_indices.numel() == 0:
+            z_imp = torch.zeros((batch_u.shape[0], self.latent_dim), dtype=y_weight.dtype, device=device)
+            z_reg = torch.zeros((batch_u.shape[0],), dtype=y_weight.dtype, device=device)
+            return z_imp, z_reg
+
+        sub_bag = F.embedding_bag(bag_indices, y_aug, bag_offsets, mode="sum")
+        implicit_unique = sub_bag[:, :-1] * inv_sqrt.unsqueeze(1)
+        y_reg_unique = sub_bag[:, -1]
+        return implicit_unique[inverse_idx], y_reg_unique[inverse_idx]
 
     def forward_batch(
         self,
@@ -202,10 +208,10 @@ class AttResRec(nn.Module):
     @torch.no_grad()
     def build_user_effective_vectors(
         self,
-        user_ids: np.ndarray,
+        user_ids: np.ndarray | torch.Tensor,
         user_csr: csr_matrix | GPUUserItemCSR,
         device: torch.device,
-        chunk_size: int = 2048,
+        chunk_size: int = 8192,
     ) -> torch.Tensor:
         self.eval()
         gpu_csr = (
@@ -213,26 +219,40 @@ class AttResRec(nn.Module):
             if isinstance(user_csr, GPUUserItemCSR)
             else GPUUserItemCSR(user_csr, device)
         )
-        out_chunks: List[torch.Tensor] = []
-        for start in range(0, len(user_ids), chunk_size):
-            u_np = user_ids[start : start + chunk_size]
-            u_t = torch.from_numpy(u_np.astype(np.int64)).to(device)
-            implicit_u, _ = self._compute_implicit_for_batch(u_t, gpu_csr)
-            p_u = self.user_factors(u_t)
-            out_chunks.append(p_u + implicit_u)
-        return torch.cat(out_chunks, dim=0)
+        u_t = (
+            user_ids.to(device=device, dtype=torch.long)
+            if isinstance(user_ids, torch.Tensor)
+            else torch.from_numpy(np.asarray(user_ids, dtype=np.int64)).to(device)
+        )
+        if gpu_csr.nnz == 0:
+            return self.user_factors(u_t)
+
+        all_y_sum = F.embedding_bag(
+            gpu_csr.indices,
+            self.item_implicit.weight,
+            gpu_csr.offsets,
+            mode="sum",
+        )
+        implicit_u = all_y_sum[u_t] * gpu_csr.inv_sqrt_len[u_t].unsqueeze(1)
+        return self.user_factors(u_t) + implicit_u
 
     @torch.no_grad()
     def predict_item_for_users(
         self,
-        user_ids: np.ndarray,
+        user_ids: np.ndarray | torch.Tensor,
         item_id: int,
-        user_csr: csr_matrix,
+        user_csr: csr_matrix | GPUUserItemCSR,
         device: torch.device,
+        x_u: Optional[torch.Tensor] = None,
     ) -> np.ndarray:
         self.eval()
-        x_u = self.build_user_effective_vectors(user_ids, user_csr, device)
-        u_t = torch.from_numpy(user_ids.astype(np.int64)).to(device)
+        u_t = (
+            user_ids.to(device=device, dtype=torch.long)
+            if isinstance(user_ids, torch.Tensor)
+            else torch.from_numpy(np.asarray(user_ids, dtype=np.int64)).to(device)
+        )
+        if x_u is None:
+            x_u = self.build_user_effective_vectors(u_t, user_csr, device)
         i_t = torch.tensor(item_id, dtype=torch.long, device=device)
 
         b_u = self.user_bias(u_t).squeeze(1)
@@ -245,12 +265,16 @@ class AttResRec(nn.Module):
     @torch.no_grad()
     def predict_all_items_for_user_batch(
         self,
-        user_ids: np.ndarray,
+        user_ids: np.ndarray | torch.Tensor,
         user_eff_vecs: torch.Tensor,
         device: torch.device,
     ) -> torch.Tensor:
         self.eval()
-        u_t = torch.from_numpy(user_ids.astype(np.int64)).to(device)
+        u_t = (
+            user_ids.to(device=device, dtype=torch.long)
+            if isinstance(user_ids, torch.Tensor)
+            else torch.from_numpy(np.asarray(user_ids, dtype=np.int64)).to(device)
+        )
         b_u = self.user_bias(u_t)
         b_i = self.item_bias.weight.squeeze(1).unsqueeze(0)
         Q = self.item_factors.weight
@@ -279,6 +303,7 @@ def train_attresrec(
     device: Optional[torch.device] = None,
     seed: int = 42,
     verbose: bool = True,
+    precomputed_csr: Optional[GPUUserItemCSR | csr_matrix] = None,
 ) -> Dict[str, object]:
     """
     AttResRec (및 Ablation 변형 모델) 학습 함수.
@@ -294,6 +319,7 @@ def train_attresrec(
     torch.manual_seed(seed)
     if device.type == "cuda":
         torch.cuda.manual_seed_all(seed)
+        torch.backends.cuda.matmul.allow_tf32 = True
 
     # 로그 출력용 모델 이름 자동 결정
     if use_chl and use_cw_sgd:
@@ -315,32 +341,46 @@ def train_attresrec(
         max_rating=max_rating,
     ).to(device)
 
-    user_csr = build_user_item_csr(user_train_items, num_items=num_items)
-    # CSR 구조를 학습 시작 전 GPU(VRAM)에 딱 1번만 올려두어 매 배치 CPU↔GPU 병목 제거!
-    gpu_csr = GPUUserItemCSR(user_csr, device)
+    if isinstance(precomputed_csr, GPUUserItemCSR) and precomputed_csr.device == device:
+        gpu_csr = precomputed_csr
+    elif isinstance(precomputed_csr, csr_matrix):
+        gpu_csr = GPUUserItemCSR(precomputed_csr, device)
+    else:
+        user_csr = build_user_item_csr(user_train_items, num_items=num_items)
+        gpu_csr = GPUUserItemCSR(user_csr, device)
 
-    u_tensor = torch.from_numpy(train_users.astype(np.int64)).to(device)
-    i_tensor = torch.from_numpy(train_items.astype(np.int64)).to(device)
-    r_tensor = torch.from_numpy(train_ratings.astype(np.float32)).to(device)
+    u_tensor = torch.from_numpy(np.asarray(train_users, dtype=np.int64)).to(device)
+    i_tensor = torch.from_numpy(np.asarray(train_items, dtype=np.int64)).to(device)
+    r_tensor = torch.from_numpy(np.asarray(train_ratings, dtype=np.float32)).to(device)
     num_samples = len(train_ratings)
 
-    optimizer = torch.optim.SGD(model.parameters(), lr=lr, weight_decay=0.0)
+    params = list(model.parameters())
+    optimizer = _make_sgd_optimizer(params, lr=lr, device=device)
     scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=lr_decay)
 
     history: List[Dict[str, float]] = []
+    do_clip = grad_clip is not None and grad_clip > 0
+    clip_val = float(grad_clip) if do_clip else 0.0
+    half_reg = 0.5 * reg_lambda
+    use_sum = loss_reduction == "sum"
 
     for epoch in range(1, epochs + 1):
         model.train()
         perm = torch.randperm(num_samples, device=device)
+        u_shuf = u_tensor[perm]
+        i_shuf = i_tensor[perm]
+        r_shuf = r_tensor[perm]
 
-        total_sq_err = torch.zeros((), device=device)
-        total_loss = torch.zeros((), device=device)
+        log_this_epoch = verbose and (epoch == 1 or epoch % 5 == 0 or epoch == epochs)
+        if log_this_epoch:
+            total_sq_err = torch.zeros((), device=device)
+            total_loss = torch.zeros((), device=device)
 
         for start in range(0, num_samples, batch_size):
-            idx = perm[start : start + batch_size]
-            bu = u_tensor[idx]
-            bi = i_tensor[idx]
-            br = r_tensor[idx]
+            end = start + batch_size
+            bu = u_shuf[start:end]
+            bi = i_shuf[start:end]
+            br = r_shuf[start:end]
 
             optimizer.zero_grad(set_to_none=True)
 
@@ -350,45 +390,35 @@ def train_attresrec(
 
             # 2. Phase 2: 손실 함수 선택 (CHL vs MSE)
             if use_chl:
-                # Eq. (13): Credibility-Aware Huber Loss
                 base_loss = credibility_aware_huber_loss(
                     errors=errors,
                     delta_u=delta_u,
                     max_rating=max_rating,
                 )
             else:
-                # Ablation (AttResRec-MSE): 일반 제곱 손실
                 base_loss = 0.5 * errors.pow(2)
 
             # 3. Phase 3: 최적화 가중치 선택 (CW-SGD vs 일반 SGD)
             # Eq. (17)~(21): 데이터 손실 기울기에만 δ_u를 곱하고, L2 정규화에는 곱하지 않음!
-            if use_cw_sgd:
-                weighted_data_loss = delta_u.detach() * base_loss
-            else:
-                weighted_data_loss = base_loss
-
-            per_sample_obj = weighted_data_loss + 0.5 * reg_lambda * reg_per_sample
-
-            if loss_reduction == "sum":
-                loss = per_sample_obj.sum()
-            else:
-                loss = per_sample_obj.mean()
+            weighted_data_loss = delta_u.detach() * base_loss if use_cw_sgd else base_loss
+            per_sample_obj = weighted_data_loss + half_reg * reg_per_sample
+            loss = per_sample_obj.sum() if use_sum else per_sample_obj.mean()
 
             # 4. 역전파 및 업데이트
             loss.backward()
-            if grad_clip is not None and grad_clip > 0:
-                torch.nn.utils.clip_grad_value_(model.parameters(), clip_value=grad_clip)
+            if do_clip:
+                _clip_grad_value_fast(params, clip_val)
             optimizer.step()
 
-            total_sq_err = total_sq_err + errors.detach().pow(2).sum()
-            total_loss = total_loss + per_sample_obj.detach().sum()
+            if log_this_epoch:
+                total_sq_err = total_sq_err + errors.detach().pow(2).sum()
+                total_loss = total_loss + per_sample_obj.detach().sum()
 
         scheduler.step()
-        train_rmse = float(np.sqrt(total_sq_err.item() / num_samples))
-        avg_loss = float(total_loss.item() / num_samples)
-        history.append({"epoch": epoch, "loss": avg_loss, "train_rmse": train_rmse})
-
-        if verbose and (epoch == 1 or epoch % 5 == 0 or epoch == epochs):
+        if log_this_epoch:
+            train_rmse = float(np.sqrt(total_sq_err.item() / num_samples))
+            avg_loss = float(total_loss.item() / num_samples)
+            history.append({"epoch": epoch, "loss": avg_loss, "train_rmse": train_rmse})
             cur_lr = scheduler.get_last_lr()[0]
             print(
                 f"  [{tag}] Epoch {epoch:02d}/{epochs} | "

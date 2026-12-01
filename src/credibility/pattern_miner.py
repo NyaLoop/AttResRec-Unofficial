@@ -55,20 +55,28 @@ def mine_cooccurrence_patterns(
         return [], np.array([], dtype=np.float64)
 
     # ------------------------------------------------------------------
-    # Step 1: Apriori 성질을 이용한 사전 필터링 (핵심 속도/메모리 최적화!)
+    # Step 1: 벡터화 CSR 구축 + Apriori 사전 필터링 (파이썬 3만 회 np.unique 루프 제거!)
     # ------------------------------------------------------------------
-    # 어떤 아이템 i 혼자서 나타난 비율이 ρ 미만이면, i를 포함한 어떤 조합도
-    # 절대로 지지도가 ρ 이상이 될 수 없습니다.
-    # 따라서 개별 빈도가 min_count = ceil(ρ * N) 이상인 아이템만 남깁니다.
     min_count = math.ceil(min_support * num_users - 1e-12)
-    item_counts = np.zeros(num_items, dtype=np.int64)
-    for items in user_items:
-        if len(items) > 0:
-            # 유저 1명 안에서 혹시 중복 아이템이 있더라도 집합(unique) 기준으로 1회만 카운트
-            uniq = np.unique(items)
-            item_counts[uniq] += 1
+    lengths = np.fromiter((len(items) for items in user_items), dtype=np.int64, count=num_users)
+    total_nnz = int(lengths.sum())
+    if total_nnz == 0:
+        return [], np.array([], dtype=np.float64)
+
+    all_rows = np.repeat(np.arange(num_users, dtype=np.int64), lengths)
+    all_cols = np.concatenate([items for items in user_items if len(items) > 0]).astype(
+        np.int64, copy=False
+    )
+    bin_csr = csr_matrix(
+        (np.ones(total_nnz, dtype=np.int8), (all_rows, all_cols)),
+        shape=(num_users, num_items),
+    )
+    # 유저 내 중복 아이템이 있더라도 1회로 통합
+    bin_csr.sum_duplicates()
+    bin_csr.data[:] = 1
 
     # 빈발 단일 아이템(frequent 1-itemsets) ID 목록
+    item_counts = np.bincount(bin_csr.indices, minlength=num_items)
     freq_items = np.where(item_counts >= min_count)[0]
     if len(freq_items) < 2:
         if verbose:
@@ -78,36 +86,13 @@ def mine_cooccurrence_patterns(
             )
         return [], np.array([], dtype=np.float64)
 
-    # 원래 아이템 ID → 축소된 열 번호(0 ~ len(freq_items)-1) 매핑 배열
-    orig_to_compact = np.full(num_items, -1, dtype=np.int64)
-    orig_to_compact[freq_items] = np.arange(len(freq_items), dtype=np.int64)
-
     # ------------------------------------------------------------------
     # Step 2: 희소 이진 행렬(CSR Matrix) → Pandas Sparse DataFrame 변환
     # ------------------------------------------------------------------
-    # [학부생 참고 - scipy.sparse.csr_matrix]
-    # 추천 행렬은 대부분이 0(미평가)이므로, 1(평가함)이 있는 위치(row, col)만
-    # 저장하는 희소 행렬(CSR)을 쓰면 메모리를 수백 배 아낄 수 있습니다.
-    row_indices: List[np.ndarray] = []
-    col_indices: List[np.ndarray] = []
-    for u, items in enumerate(user_items):
-        if len(items) == 0:
-            continue
-        mapped = orig_to_compact[np.unique(items)]
-        valid = mapped[mapped >= 0]
-        if len(valid) > 0:
-            row_indices.append(np.full(len(valid), u, dtype=np.int64))
-            col_indices.append(valid)
-
-    if not row_indices:
-        return [], np.array([], dtype=np.float64)
-
-    rows = np.concatenate(row_indices)
-    cols = np.concatenate(col_indices)
-    data = np.ones(len(rows), dtype=bool)
-
     # 크기: (전체 유저 수 N) × (빈발 단일 아이템 수 M_freq)
-    sparse_mat = csr_matrix((data, (rows, cols)), shape=(num_users, len(freq_items)), dtype=bool)
+    sparse_mat = bin_csr[:, freq_items].tocsr().astype(bool)
+    if sparse_mat.nnz == 0:
+        return [], np.array([], dtype=np.float64)
 
     # mlxtend의 fpgrowth는 bool 타입의 Pandas Sparse DataFrame에서 정수 컬럼명이 0부터 시작해야 합니다.
     # (희소 데이터셋에서 0번 아이템이 필터링되면 기존 item_id 컬럼명이 0으로 시작하지 않아 ValueError 발생)

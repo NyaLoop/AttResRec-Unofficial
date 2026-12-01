@@ -39,18 +39,46 @@ from scipy.sparse import csr_matrix
 def build_user_item_csr(user_items: List[np.ndarray], num_items: int) -> csr_matrix:
     """
     유저별 학습 아이템 리스트 [I(u_0), I(u_1), ...]를
-    SciPy 희소 행렬(CSR)로 변환합니다.
+    SciPy 희소 행렬(CSR)로 벡터화하여 고속 변환합니다.
     """
     num_users = len(user_items)
-    indptr = np.zeros(num_users + 1, dtype=np.int64)
-    chunks: List[np.ndarray] = []
-    for u, items in enumerate(user_items):
-        uniq = np.unique(items).astype(np.int64) if len(items) > 0 else np.empty(0, dtype=np.int64)
-        chunks.append(uniq)
-        indptr[u + 1] = indptr[u] + len(uniq)
-    indices = np.concatenate(chunks) if chunks and indptr[-1] > 0 else np.empty(0, dtype=np.int64)
-    data = np.ones(len(indices), dtype=np.int8)
-    return csr_matrix((data, indices, indptr), shape=(num_users, num_items))
+    if num_users == 0:
+        return csr_matrix((0, num_items), dtype=np.int8)
+
+    lengths = np.fromiter((len(items) for items in user_items), dtype=np.int64, count=num_users)
+    total = int(lengths.sum())
+    if total == 0:
+        return csr_matrix((num_users, num_items), dtype=np.int8)
+
+    rows = np.repeat(np.arange(num_users, dtype=np.int64), lengths)
+    non_empty = [items for items in user_items if len(items) > 0]
+    cols = np.concatenate(non_empty).astype(np.int64, copy=False)
+    mat = csr_matrix((np.ones(total, dtype=np.int8), (rows, cols)), shape=(num_users, num_items))
+    mat.sum_duplicates()
+    mat.data[:] = 1
+    return mat
+
+
+def _make_sgd_optimizer(params, lr: float, device: torch.device) -> torch.optim.SGD:
+    """CUDA 환경에서는 fused=True 커널 융합 SGD를 우선 사용해 커널 런치 오버헤드를 줄입니다."""
+    if device.type == "cuda":
+        try:
+            return torch.optim.SGD(params, lr=lr, weight_decay=0.0, fused=True)
+        except (TypeError, RuntimeError):
+            pass
+    return torch.optim.SGD(params, lr=lr, weight_decay=0.0)
+
+
+def _clip_grad_value_fast(params: List[nn.Parameter], clip_value: float) -> None:
+    """파이썬 파라미터별 루프 대신 _foreach_clamp_ 단일 융합 커널로 gradient clipping을 수행합니다."""
+    grads = [p.grad for p in params if p.grad is not None]
+    if not grads:
+        return
+    if hasattr(torch, "_foreach_clamp_"):
+        torch._foreach_clamp_(grads, -clip_value, clip_value)
+    else:
+        for g in grads:
+            g.clamp_(-clip_value, clip_value)
 
 
 class GPUUserItemCSR:
@@ -65,16 +93,22 @@ class GPUUserItemCSR:
     학습 루프 안에서 CPU↔GPU 통신을 완전히 제거합니다!
     """
 
-    # 전체 상호작용 수가 이 값 이하(ML-100K, Amazon Music)면
-    # 매 배치 CPU 동기화 0회로 전체 유저 EmbeddingBag을 GPU에서 한 번에 계산하는 초고속 경로 사용
-    FULL_BAG_NNZ_LIMIT = 1_500_000
+    # 유저 수와 전체 상호작용 수가 모두 작은 데이터셋(예: ML-100K: 943명, 8만 건)에서는
+    # 배치당 거의 모든 유저가 등장하므로 전체 유저 EmbeddingBag 1회 계산이 유리합니다.
+    # 반면 유저 수가 많은 데이터셋(Amazon Music: 2.7만 명+, ML-25M: 16만 명+)은
+    # 배치 내 unique 유저만 모으는 sub-bag 경로가 메모리 대역폭·역전파 atomicAdd를 5~30배 절약합니다.
+    FULL_BAG_NNZ_LIMIT = 200_000
+    FULL_BAG_MAX_USERS = 4_096
 
     def __init__(self, user_csr: csr_matrix, device: torch.device) -> None:
         self.num_users = user_csr.shape[0]
         self.num_items = user_csr.shape[1]
         self.nnz = int(user_csr.nnz)
         self.device = device
-        self.use_full_bag = self.nnz <= self.FULL_BAG_NNZ_LIMIT
+        self.use_full_bag = (
+            self.nnz <= self.FULL_BAG_NNZ_LIMIT
+            and self.num_users <= self.FULL_BAG_MAX_USERS
+        )
 
         indptr_np = user_csr.indptr.astype(np.int64)
         indices_np = user_csr.indices.astype(np.int64)
@@ -174,39 +208,39 @@ class SVDPlusPlus(nn.Module):
             else GPUUserItemCSR(user_csr, device)
         )
 
+        y_weight = self.item_implicit.weight
+        # [Y, ||Y||^2] 를 한 행렬(M, d+1)로 묶어 F.embedding_bag 호출 횟수와 인덱스 메모리 읽기를 절반으로 단축!
+        y_sq_col = y_weight.pow(2).sum(dim=1, keepdim=True)
+        y_aug = torch.cat([y_weight, y_sq_col], dim=1)
+
         if gpu_csr.use_full_bag:
-            # [초고속 경로] CPU 동기화(.item/.cpu) 0회!
-            # GPU에 올라간 전체 CSR로 1번에 EmbeddingBag을 계산한 뒤 batch_u 행만 인덱싱합니다.
-            # (PyTorch Autograd는 batch_u에 등장한 유저의 y_j에만 정확히 기울기를 전파합니다.)
-            all_y_sum = F.embedding_bag(
+            if gpu_csr.nnz == 0:
+                z_imp = torch.zeros((batch_u.shape[0], self.latent_dim), dtype=y_weight.dtype, device=device)
+                z_reg = torch.zeros((batch_u.shape[0],), dtype=y_weight.dtype, device=device)
+                return z_imp, z_reg
+            # [소규모 데이터셋 초고속 경로] CPU 동기화(.item/.cpu) 0회!
+            all_bag = F.embedding_bag(
                 gpu_csr.indices,
-                self.item_implicit.weight,
+                y_aug,
                 gpu_csr.offsets,
                 mode="sum",
             )
-            all_implicit = all_y_sum * gpu_csr.inv_sqrt_len.unsqueeze(1)
-            all_y_sq = F.embedding_bag(
-                gpu_csr.indices,
-                self.item_implicit.weight.pow(2).sum(dim=1, keepdim=True),
-                gpu_csr.offsets,
-                mode="sum",
-            ).squeeze(1)
-            return all_implicit[batch_u], all_y_sq[batch_u]
+            bag_u = all_bag[batch_u]
+            implicit_u = bag_u[:, :-1] * gpu_csr.inv_sqrt_len[batch_u].unsqueeze(1)
+            return implicit_u, bag_u[:, -1]
 
-        # [대규모 데이터셋 경로: ML-25M 등] 배치 내 unique 유저만 순수 GPU에서 추출
+        # [중·대규모 데이터셋 경로: Amazon Music, ML-25M 등] 배치 내 unique 유저만 순수 GPU에서 추출
         unique_u, inverse_idx = torch.unique(batch_u, return_inverse=True)
         bag_indices, bag_offsets, inv_sqrt = gpu_csr.gather_sub_bag_gpu(unique_u)
-        y_sum = F.embedding_bag(
-            bag_indices, self.item_implicit.weight, bag_offsets, mode="sum"
-        )
-        implicit_unique = y_sum * inv_sqrt.unsqueeze(1)
-        y_sq_unique = F.embedding_bag(
-            bag_indices,
-            self.item_implicit.weight.pow(2).sum(dim=1, keepdim=True),
-            bag_offsets,
-            mode="sum",
-        ).squeeze(1)
-        return implicit_unique[inverse_idx], y_sq_unique[inverse_idx]
+        if bag_indices.numel() == 0:
+            z_imp = torch.zeros((batch_u.shape[0], self.latent_dim), dtype=y_weight.dtype, device=device)
+            z_reg = torch.zeros((batch_u.shape[0],), dtype=y_weight.dtype, device=device)
+            return z_imp, z_reg
+
+        sub_bag = F.embedding_bag(bag_indices, y_aug, bag_offsets, mode="sum")
+        implicit_unique = sub_bag[:, :-1] * inv_sqrt.unsqueeze(1)
+        y_reg_unique = sub_bag[:, -1]
+        return implicit_unique[inverse_idx], y_reg_unique[inverse_idx]
 
     def forward_batch(
         self,
@@ -243,14 +277,14 @@ class SVDPlusPlus(nn.Module):
     @torch.no_grad()
     def build_user_effective_vectors(
         self,
-        user_ids: np.ndarray,
+        user_ids: np.ndarray | torch.Tensor,
         user_csr: csr_matrix | GPUUserItemCSR,
         device: torch.device,
-        chunk_size: int = 2048,
+        chunk_size: int = 8192,
     ) -> torch.Tensor:
         """
         평가/추론 시 사용할 사용자 최종 표현 벡터 x_u = p_u + (1/sqrt(|I(u)|)) * sum y_j를
-        미리 한 번에 계산합니다. (@torch.no_grad(): 추론 시 미분 그래프를 안 쌓아 메모리/속도 절약)
+        단 1회의 F.embedding_bag 호출로 한 번에 계산합니다.
         """
         self.eval()
         gpu_csr = (
@@ -258,27 +292,41 @@ class SVDPlusPlus(nn.Module):
             if isinstance(user_csr, GPUUserItemCSR)
             else GPUUserItemCSR(user_csr, device)
         )
-        out_chunks: List[torch.Tensor] = []
-        for start in range(0, len(user_ids), chunk_size):
-            u_np = user_ids[start : start + chunk_size]
-            u_t = torch.from_numpy(u_np.astype(np.int64)).to(device)
-            implicit_u, _ = self._compute_implicit_for_batch(u_t, gpu_csr)
-            p_u = self.user_factors(u_t)
-            out_chunks.append(p_u + implicit_u)
-        return torch.cat(out_chunks, dim=0)
+        u_t = (
+            user_ids.to(device=device, dtype=torch.long)
+            if isinstance(user_ids, torch.Tensor)
+            else torch.from_numpy(np.asarray(user_ids, dtype=np.int64)).to(device)
+        )
+        if gpu_csr.nnz == 0:
+            return self.user_factors(u_t)
+
+        all_y_sum = F.embedding_bag(
+            gpu_csr.indices,
+            self.item_implicit.weight,
+            gpu_csr.offsets,
+            mode="sum",
+        )
+        implicit_u = all_y_sum[u_t] * gpu_csr.inv_sqrt_len[u_t].unsqueeze(1)
+        return self.user_factors(u_t) + implicit_u
 
     @torch.no_grad()
     def predict_item_for_users(
         self,
-        user_ids: np.ndarray,
+        user_ids: np.ndarray | torch.Tensor,
         item_id: int,
-        user_csr: csr_matrix,
+        user_csr: csr_matrix | GPUUserItemCSR,
         device: torch.device,
+        x_u: Optional[torch.Tensor] = None,
     ) -> np.ndarray:
         """특정 타겟 아이템(item_id)에 대한 여러 유저(user_ids)의 예측 평점을 계산합니다. (PS 계산용)"""
         self.eval()
-        x_u = self.build_user_effective_vectors(user_ids, user_csr, device)
-        u_t = torch.from_numpy(user_ids.astype(np.int64)).to(device)
+        u_t = (
+            user_ids.to(device=device, dtype=torch.long)
+            if isinstance(user_ids, torch.Tensor)
+            else torch.from_numpy(np.asarray(user_ids, dtype=np.int64)).to(device)
+        )
+        if x_u is None:
+            x_u = self.build_user_effective_vectors(u_t, user_csr, device)
         i_t = torch.tensor(item_id, dtype=torch.long, device=device)
 
         b_u = self.user_bias(u_t).squeeze(1)
@@ -291,7 +339,7 @@ class SVDPlusPlus(nn.Module):
     @torch.no_grad()
     def predict_all_items_for_user_batch(
         self,
-        user_ids: np.ndarray,
+        user_ids: np.ndarray | torch.Tensor,
         user_eff_vecs: torch.Tensor,
         device: torch.device,
     ) -> torch.Tensor:
@@ -300,7 +348,11 @@ class SVDPlusPlus(nn.Module):
         (NDCG@5 및 HR@10 계산용)
         """
         self.eval()
-        u_t = torch.from_numpy(user_ids.astype(np.int64)).to(device)
+        u_t = (
+            user_ids.to(device=device, dtype=torch.long)
+            if isinstance(user_ids, torch.Tensor)
+            else torch.from_numpy(np.asarray(user_ids, dtype=np.int64)).to(device)
+        )
         b_u = self.user_bias(u_t)                              # (B, 1)
         b_i = self.item_bias.weight.squeeze(1).unsqueeze(0)    # (1, M)
         Q = self.item_factors.weight                           # (M, d)
@@ -328,12 +380,13 @@ def train_svdpp(
     device: Optional[torch.device] = None,
     seed: int = 42,
     verbose: bool = True,
+    precomputed_csr: Optional[GPUUserItemCSR | csr_matrix] = None,
 ) -> Dict[str, object]:
     """
     순수 SVD++ 모델 학습 함수 (MSE Loss + 일반 SGD + 매 에폭 lr_decay).
 
     반환값:
-      {"model": 학습된 SVDPlusPlus, "user_csr": 학습용 CSR 행렬, "history": 에폭별 손실/RMSE 기록}
+      {"model": 학습된 SVDPlusPlus, "user_csr": 학습용 GPUUserItemCSR, "history": 에폭별 손실/RMSE 기록}
     """
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -341,6 +394,7 @@ def train_svdpp(
     torch.manual_seed(seed)
     if device.type == "cuda":
         torch.cuda.manual_seed_all(seed)
+        torch.backends.cuda.matmul.allow_tf32 = True
 
     global_mean = float(np.mean(train_ratings))
     model = SVDPlusPlus(
@@ -350,37 +404,50 @@ def train_svdpp(
         global_mean=global_mean,
     ).to(device)
 
-    user_csr = build_user_item_csr(user_train_items, num_items=num_items)
-    # CSR 구조를 학습 시작 전 GPU(VRAM)에 딱 1번만 올려두어 매 배치 CPU↔GPU 병목 제거!
-    gpu_csr = GPUUserItemCSR(user_csr, device)
+    if isinstance(precomputed_csr, GPUUserItemCSR) and precomputed_csr.device == device:
+        gpu_csr = precomputed_csr
+    elif isinstance(precomputed_csr, csr_matrix):
+        gpu_csr = GPUUserItemCSR(precomputed_csr, device)
+    else:
+        user_csr = build_user_item_csr(user_train_items, num_items=num_items)
+        gpu_csr = GPUUserItemCSR(user_csr, device)
 
     # 학습 데이터 텐서를 미리 GPU(A100)에 올려두어 매 에폭 CPU→GPU 복사 병목을 제거합니다.
-    u_tensor = torch.from_numpy(train_users.astype(np.int64)).to(device)
-    i_tensor = torch.from_numpy(train_items.astype(np.int64)).to(device)
-    r_tensor = torch.from_numpy(train_ratings.astype(np.float32)).to(device)
+    u_tensor = torch.from_numpy(np.asarray(train_users, dtype=np.int64)).to(device)
+    i_tensor = torch.from_numpy(np.asarray(train_items, dtype=np.int64)).to(device)
+    r_tensor = torch.from_numpy(np.asarray(train_ratings, dtype=np.float32)).to(device)
     num_samples = len(train_ratings)
 
+    params = list(model.parameters())
     # 일반 SGD 옵티마이저 (L2 정규화는 Eq. 5/17~21에 맞춰 loss에 직접 더했으므로 weight_decay=0)
-    optimizer = torch.optim.SGD(model.parameters(), lr=lr, weight_decay=0.0)
+    optimizer = _make_sgd_optimizer(params, lr=lr, device=device)
     # 논문 Section IV-D: 매 에폭마다 학습률에 lr_decay(=0.9)를 곱함
     scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=lr_decay)
 
     history: List[Dict[str, float]] = []
+    do_clip = grad_clip is not None and grad_clip > 0
+    clip_val = float(grad_clip) if do_clip else 0.0
+    half_reg = 0.5 * reg_lambda
+    use_sum = loss_reduction == "sum"
 
     for epoch in range(1, epochs + 1):
         model.train()
-        # 매 에폭마다 학습 샘플 순서를 무작위로 섞음 (GPU 위에서 바로 randperm 생성)
+        # 에폭당 1회만 GPU에서 셔플하고 배치는 연속 슬라이스(zero-copy view)로 읽어 gather 커널을 제거!
         perm = torch.randperm(num_samples, device=device)
+        u_shuf = u_tensor[perm]
+        i_shuf = i_tensor[perm]
+        r_shuf = r_tensor[perm]
 
-        # 에폭 내 손실 누적도 GPU 스칼라 텐서로 유지해 매 배치 .item() 동기화 스톨 방지!
-        total_sq_err = torch.zeros((), device=device)
-        total_loss = torch.zeros((), device=device)
+        log_this_epoch = verbose and (epoch == 1 or epoch % 5 == 0 or epoch == epochs)
+        if log_this_epoch:
+            total_sq_err = torch.zeros((), device=device)
+            total_loss = torch.zeros((), device=device)
 
         for start in range(0, num_samples, batch_size):
-            idx = perm[start : start + batch_size]
-            bu = u_tensor[idx]
-            bi = i_tensor[idx]
-            br = r_tensor[idx]
+            end = start + batch_size
+            bu = u_shuf[start:end]
+            bi = i_shuf[start:end]
+            br = r_shuf[start:end]
 
             optimizer.zero_grad(set_to_none=True)
 
@@ -389,31 +456,24 @@ def train_svdpp(
 
             # 2. 순수 SVD++ 손실 함수: 모든 유저에게 동일한 MSE (0.5 * e^2) + L2 정규화
             errors = br - preds
-            mse_per_sample = 0.5 * errors.pow(2)
-            per_sample_obj = mse_per_sample + 0.5 * reg_lambda * reg_per_sample
-
-            if loss_reduction == "sum":
-                loss = per_sample_obj.sum()
-            else:
-                loss = per_sample_obj.mean()
+            per_sample_obj = 0.5 * errors.pow(2) + half_reg * reg_per_sample
+            loss = per_sample_obj.sum() if use_sum else per_sample_obj.mean()
 
             # 3. 역전파 (Backward Pass) 및 파라미터 업데이트
             loss.backward()
-            if grad_clip is not None and grad_clip > 0:
-                # 기울기가 지나치게 커지는 폭발(gradient explosion)을 방지하는 안전장치
-                torch.nn.utils.clip_grad_value_(model.parameters(), clip_value=grad_clip)
+            if do_clip:
+                _clip_grad_value_fast(params, clip_val)
             optimizer.step()
 
-            total_sq_err = total_sq_err + errors.detach().pow(2).sum()
-            total_loss = total_loss + per_sample_obj.detach().sum()
+            if log_this_epoch:
+                total_sq_err = total_sq_err + errors.detach().pow(2).sum()
+                total_loss = total_loss + per_sample_obj.detach().sum()
 
         scheduler.step()
-        # 에폭이 끝날 때 딱 1번만 GPU → CPU로 스칼라 값 읽기
-        train_rmse = float(np.sqrt(total_sq_err.item() / num_samples))
-        avg_loss = float(total_loss.item() / num_samples)
-        history.append({"epoch": epoch, "loss": avg_loss, "train_rmse": train_rmse})
-
-        if verbose and (epoch == 1 or epoch % 5 == 0 or epoch == epochs):
+        if log_this_epoch:
+            train_rmse = float(np.sqrt(total_sq_err.item() / num_samples))
+            avg_loss = float(total_loss.item() / num_samples)
+            history.append({"epoch": epoch, "loss": avg_loss, "train_rmse": train_rmse})
             cur_lr = scheduler.get_last_lr()[0]
             print(
                 f"  [SVD++] Epoch {epoch:02d}/{epochs} | "

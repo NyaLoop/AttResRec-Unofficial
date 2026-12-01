@@ -19,11 +19,14 @@ src/data/attack.py — Shilling Attack (Push Attack) 데이터 주입 모듈
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List
+from typing import Dict, List, Tuple
 
 import numpy as np
 
 from src.data.loader import RatingDataset
+
+# 데이터셋별 전체/아이템별 평균·표준편차·인기순 목록 캐시 (240회 반복 계산 방지)
+_RATING_STATS_CACHE: Dict[int, Tuple[float, float, np.ndarray, np.ndarray, np.ndarray]] = {}
 
 
 @dataclass
@@ -57,7 +60,13 @@ class PoisonedTrainingData:
 def _compute_rating_statistics(dataset: RatingDataset):
     """
     공격 프로필 생성에 필요한 전체/아이템별 평균·표준편차 및 인기순 아이템 목록을 계산합니다.
+    동일 데이터셋에서는 1회만 계산하고 캐시에서 재사용합니다.
     """
+    cache_key = id(dataset)
+    cached = _RATING_STATS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
     global_mean = float(np.mean(dataset.train_ratings))
     global_std = float(np.std(dataset.train_ratings))
     if global_std < 1e-6:
@@ -90,7 +99,9 @@ def _compute_rating_statistics(dataset: RatingDataset):
     # 인기순 정렬 (평점 개수가 많은 아이템이 앞에 오도록 내림차순 정렬)
     popular_items = np.argsort(-counts)
 
-    return global_mean, global_std, item_means, item_stds, popular_items
+    result = (global_mean, global_std, item_means, item_stds, popular_items)
+    _RATING_STATS_CACHE[cache_key] = result
+    return result
 
 
 def generate_push_attack(

@@ -42,24 +42,27 @@ from scipy.sparse import csr_matrix
 from src.data.loader import RatingDataset
 from src.models.svdpp import build_user_item_csr
 
-# 데이터셋별로 변하지 않는 평가 보조 데이터(CSR, IDCG, GPU 테스트 텐서)를 재사용하기 위한 캐시
+# 데이터셋별로 변하지 않는 평가 보조 데이터(GPU CSR, IDCG, 정렬된 테스트 키/이득, 타겟별 평가 유저) 캐시
 _EVAL_CACHE: Dict[tuple, Dict[str, Any]] = {}
+_EVAL_USERS_CACHE: Dict[tuple, np.ndarray] = {}
 
 
 def _get_eval_cache(dataset: RatingDataset, ndcg_k: int, device: torch.device) -> Dict[str, Any]:
     """
     공격 설정이 바뀌어도 정상 데이터셋 자체(학습 아이템 마스킹, 테스트셋, IDCG@K)는
-    절대 바뀌지 않으므로 딱 1번만 계산해 캐시에 저장해 둡니다.
+    절대 바뀌지 않으므로 딱 1번만 계산해 GPU 텐서로 캐싱해 둡니다.
     """
     key = (id(dataset), ndcg_k, str(device))
     cached = _EVAL_CACHE.get(key)
     if cached is not None:
         return cached
 
-    # 1. 마스킹용 정상 유저 학습 CSR 행렬 (1회만 생성)
+    # 1. 마스킹용 정상 유저 학습 CSR 행렬을 GPU에 1번만 올려둠 (배치마다 CPU 슬라이싱/복사 제거!)
     train_csr = build_user_item_csr(dataset.user_train_items, num_items=dataset.num_items)
+    train_indptr_gpu = torch.from_numpy(train_csr.indptr.astype(np.int64)).to(device)
+    train_indices_gpu = torch.from_numpy(train_csr.indices.astype(np.int64)).to(device)
 
-    # 2. 유저별 Ideal DCG@K 사전 계산 (매 평가마다 테스트 평점을 정렬하지 않아도 됨!)
+    # 2. 유저별 Ideal DCG@K 사전 계산 → GPU 텐서로 보관
     discounts = 1.0 / np.log2(np.arange(2, ndcg_k + 2, dtype=np.float64))
     idcg_arr = np.zeros(dataset.num_users, dtype=np.float64)
     for u_int, gt_dict in dataset.user_test_ratings.items():
@@ -69,19 +72,44 @@ def _get_eval_cache(dataset: RatingDataset, ndcg_k: int, device: torch.device) -
         idcg_arr[u_int] = float(
             np.sum((np.power(2.0, ideal_rels) - 1.0) * discounts[: len(ideal_rels)])
         )
+    discounts_gpu = torch.from_numpy(discounts).to(device=device, dtype=torch.float64).unsqueeze(0)
+    idcg_gpu = torch.from_numpy(idcg_arr).to(device=device, dtype=torch.float64)
 
-    # 3. Test RMSE용 텐서도 GPU에 1번만 올려두고 재사용
-    test_u_gpu = torch.from_numpy(dataset.test_users.astype(np.int64)).to(device)
-    test_i_gpu = torch.from_numpy(dataset.test_items.astype(np.int64)).to(device)
-    test_r_gpu = torch.from_numpy(dataset.test_ratings.astype(np.float32)).to(device)
+    # 3. GPU NDCG@K 고속 조회용 정렬된 (user * num_items + item) 키 + (2^r - 1) gain 테이블
+    test_u_np = dataset.test_users.astype(np.int64, copy=False)
+    test_i_np = dataset.test_items.astype(np.int64, copy=False)
+    test_r_np = dataset.test_ratings.astype(np.float32, copy=False)
+
+    num_items = int(dataset.num_items)
+    test_keys_np = test_u_np * num_items + test_i_np
+    sort_order = np.argsort(test_keys_np)
+    test_keys_sorted = test_keys_np[sort_order]
+    test_gains_sorted = np.power(2.0, test_r_np[sort_order].astype(np.float64)) - 1.0
+
+    test_keys_gpu = torch.from_numpy(test_keys_sorted).to(device=device, dtype=torch.long)
+    test_gains_gpu = torch.from_numpy(test_gains_sorted).to(device=device, dtype=torch.float64)
+
+    # 4. Test RMSE용 텐서도 GPU에 1번만 올려두고 재사용
+    test_u_gpu = torch.from_numpy(test_u_np).to(device)
+    test_i_gpu = torch.from_numpy(test_i_np).to(device)
+    test_r_gpu = torch.from_numpy(test_r_np).to(device)
+    all_genuine_gpu = torch.arange(dataset.num_users, dtype=torch.long, device=device)
 
     cached = {
         "train_csr": train_csr,
+        "train_indptr_gpu": train_indptr_gpu,
+        "train_indices_gpu": train_indices_gpu,
         "discounts": discounts,
+        "discounts_gpu": discounts_gpu,
         "idcg_arr": idcg_arr,
+        "idcg_gpu": idcg_gpu,
+        "test_keys_gpu": test_keys_gpu,
+        "test_gains_gpu": test_gains_gpu,
         "test_u_gpu": test_u_gpu,
         "test_i_gpu": test_i_gpu,
         "test_r_gpu": test_r_gpu,
+        "all_genuine_gpu": all_genuine_gpu,
+        "eval_users_gpu_map": {},
     }
     _EVAL_CACHE[key] = cached
     return cached
@@ -92,12 +120,19 @@ def get_eval_users_for_target(dataset: RatingDataset, target_item: int) -> np.nd
     논문 Section V-B & Eq. (25):
     타겟 아이템 i^T와 기존 상호작용 이력이 전혀 없는 정상 유저 집합
       { u ∈ U^G | i^T ∉ I(u) }
-    을 반환합니다.
+    을 반환합니다. (동일 데이터셋/타겟 조합은 캐싱하여 700회+ 반복 루프 방지)
     """
-    eval_users = [
-        u for u in range(dataset.num_users) if target_item not in dataset.user_all_items[u]
-    ]
-    return np.array(eval_users, dtype=np.int64)
+    cache_key = (id(dataset), int(target_item))
+    cached = _EVAL_USERS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    eval_users = np.array(
+        [u for u in range(dataset.num_users) if target_item not in dataset.user_all_items[u]],
+        dtype=np.int64,
+    )
+    _EVAL_USERS_CACHE[cache_key] = eval_users
+    return eval_users
 
 
 def compute_prediction_shift(
@@ -163,83 +198,100 @@ def evaluate_ranking_metrics(
     hr_k: int = 10,
     target_item: Optional[int] = None,
     eval_batch_size: int = 1024,
+    x_all: Optional[torch.Tensor] = None,
 ) -> Dict[str, float]:
     """
-    GPU 배치 행렬곱 + 일괄 마스킹으로 NDCG@K, Test RMSE, HR@K를 고속 계산합니다.
+    100% GPU 배치 행렬곱 + GPU CSR 일괄 마스킹 + GPU searchsorted NDCG@K/HR@K 계산.
+    (평가 루프 중 CPU 복사·파이썬 유저 루프 0회!)
     """
     model.eval()
     max_k = max(ndcg_k, hr_k)
     cache = _get_eval_cache(dataset, ndcg_k=ndcg_k, device=device)
-    train_csr: csr_matrix = cache["train_csr"]
-    discounts: np.ndarray = cache["discounts"]
-    idcg_arr: np.ndarray = cache["idcg_arr"]
+    train_indptr_gpu: torch.Tensor = cache["train_indptr_gpu"]
+    train_indices_gpu: torch.Tensor = cache["train_indices_gpu"]
+    discounts_gpu: torch.Tensor = cache["discounts_gpu"]
+    idcg_gpu: torch.Tensor = cache["idcg_gpu"]
+    test_keys_gpu: torch.Tensor = cache["test_keys_gpu"]
+    test_gains_gpu: torch.Tensor = cache["test_gains_gpu"]
+    all_genuine_gpu: torch.Tensor = cache["all_genuine_gpu"]
+    num_test = int(test_keys_gpu.numel())
+    num_items = int(dataset.num_items)
 
-    # 1. 모든 정상 유저의 표현 벡터 x_u를 딱 1번만 계산 (NDCG/HR + Test RMSE 모두 재사용!)
-    all_genuine = np.arange(dataset.num_users, dtype=np.int64)
-    x_all = model.build_user_effective_vectors(all_genuine, user_csr, device)
+    # 1. 모든 정상 유저의 표현 벡터 x_u를 딱 1번만 계산 (이미 계산되어 넘어오면 재사용!)
+    if x_all is None:
+        x_all = model.build_user_effective_vectors(all_genuine_gpu, user_csr, device)
 
-    # 2. 평가 대상 정상 유저 목록 결정
+    # 2. 평가 대상 정상 유저 GPU 텐서 조회 (타겟별 캐시)
     if target_item is not None:
-        # 논문 Section V-B: 타겟 아이템과 상호작용 이력이 없는 정상 유저를 평가 유저로 사용
-        eval_users = get_eval_users_for_target(dataset, target_item)
+        eval_map: Dict[int, torch.Tensor] = cache["eval_users_gpu_map"]
+        t_key = int(target_item)
+        eval_users_gpu = eval_map.get(t_key)
+        if eval_users_gpu is None:
+            eval_users_np = get_eval_users_for_target(dataset, target_item)
+            eval_users_gpu = torch.from_numpy(eval_users_np).to(device)
+            eval_map[t_key] = eval_users_gpu
     else:
-        eval_users = all_genuine
+        eval_users_gpu = all_genuine_gpu
 
-    ndcg_sum = 0.0
-    ndcg_user_count = 0
-    hr_hits = 0
-    hr_user_count = 0
+    num_eval = int(eval_users_gpu.numel())
+    ndcg_sum_gpu = torch.zeros((), dtype=torch.float64, device=device)
+    ndcg_cnt_gpu = torch.zeros((), dtype=torch.long, device=device)
+    hr_hits_gpu = torch.zeros((), dtype=torch.long, device=device)
 
-    # 3. eval_batch_size 명씩 묶어 GPU에서 (B, M) 예측 행렬 계산 → 일괄 마스킹 → Top-K 추출
-    for start in range(0, len(eval_users), eval_batch_size):
-        end = min(start + eval_batch_size, len(eval_users))
-        batch_u = eval_users[start:end]
-        batch_u_t = torch.from_numpy(batch_u).to(device)
+    # 3. eval_batch_size 명씩 묶어 GPU에서 (B, M) 예측 → GPU 마스킹 → Top-K → NDCG/HR 일괄 집계
+    for start in range(0, num_eval, eval_batch_size):
+        end = min(start + eval_batch_size, num_eval)
+        batch_u_t = eval_users_gpu[start:end]
         batch_x = x_all[batch_u_t]
 
         # scores: shape = (B, M)
-        scores = model.predict_all_items_for_user_batch(batch_u, batch_x, device)
+        scores = model.predict_all_items_for_user_batch(batch_u_t, batch_x, device)
 
-        # [핵심 GPU 고속화] 배치 전체의 학습 아이템 위치를 단 1번의 인덱싱으로 -1e9 마스킹!
-        sub = train_csr[batch_u]
-        if sub.nnz > 0:
-            row_idx = np.repeat(np.arange(len(batch_u), dtype=np.int64), np.diff(sub.indptr))
-            col_idx = sub.indices.astype(np.int64)
-            scores[
-                torch.from_numpy(row_idx).to(device),
-                torch.from_numpy(col_idx).to(device),
-            ] = -1e9
+        # [100% GPU 마스킹] 캐싱된 GPU CSR에서 배치 유저의 학습 아이템을 직접 -1e9 마스킹
+        starts = train_indptr_gpu[batch_u_t]
+        ends = train_indptr_gpu[batch_u_t + 1]
+        lens = ends - starts
+        total_seen = int(lens.sum().item())
+        if total_seen > 0:
+            row_idx = torch.repeat_interleave(
+                torch.arange(batch_u_t.numel(), device=device), lens
+            )
+            offsets = torch.zeros_like(lens)
+            if lens.numel() > 1:
+                offsets[1:] = torch.cumsum(lens[:-1], dim=0)
+            within = torch.arange(total_seen, device=device) - offsets[row_idx]
+            col_idx = train_indices_gpu[starts[row_idx] + within]
+            scores[row_idx, col_idx] = -1e9
 
-        # torch.topk: 각 행(유저)별로 점수가 가장 높은 상위 max_k개의 아이템 인덱스를 GPU에서 추출
-        topk_items = torch.topk(scores, k=min(max_k, dataset.num_items), dim=1).indices
+        # torch.topk: 각 행(유저)별 상위 max_k개 아이템 인덱스 추출
+        topk_items = torch.topk(scores, k=min(max_k, num_items), dim=1).indices
 
-        # (a) HR@K for poisoned item (Eq. 25, 26) — GPU 벡터 연산으로 1줄 집계!
+        # (a) HR@K for poisoned item (Eq. 25, 26) — GPU 스칼라 누적 (동기화 0회!)
         if target_item is not None:
-            hr_user_count += len(batch_u)
-            hr_hits += int((topk_items[:, :hr_k] == target_item).any(dim=1).sum().item())
+            hr_hits_gpu = hr_hits_gpu + (topk_items[:, :hr_k] == target_item).any(dim=1).sum()
 
-        # (b) NDCG@K (Eq. 22, 23) — 상위 ndcg_k개만 CPU로 내려와 사전 계산된 IDCG로 즉시 계산
-        topk_ndcg_np = topk_items[:, :ndcg_k].cpu().numpy()
-        for local_idx, u in enumerate(batch_u):
-            u_int = int(u)
-            idcg = idcg_arr[u_int]
-            if idcg <= 0.0:
-                continue
-            gt_dict = dataset.user_test_ratings[u_int]
-            rec_list = topk_ndcg_np[local_idx]
-            dcg = 0.0
-            for rank_idx, item_id in enumerate(rec_list):
-                rel = gt_dict.get(int(item_id), 0.0)
-                if rel > 0.0:
-                    dcg += (2.0**rel - 1.0) * discounts[rank_idx]
-            ndcg_sum += dcg / idcg
-            ndcg_user_count += 1
+        # (b) NDCG@K (Eq. 22, 23) — 100% GPU searchsorted 조회 (파이썬 유저 루프 0회!)
+        if num_test > 0:
+            topk_ndcg = topk_items[:, :ndcg_k]  # (B, ndcg_k)
+            query_keys = batch_u_t.unsqueeze(1) * num_items + topk_ndcg
+            pos = torch.searchsorted(test_keys_gpu, query_keys)
+            pos_clamped = pos.clamp(max=num_test - 1)
+            hit = (pos < num_test) & (test_keys_gpu[pos_clamped] == query_keys)
+            gains = torch.where(hit, test_gains_gpu[pos_clamped], 0.0)
+            dcg = (gains * discounts_gpu).sum(dim=1)
+            batch_idcg = idcg_gpu[batch_u_t]
+            valid = batch_idcg > 0.0
+            ndcg_sum_gpu = ndcg_sum_gpu + torch.where(
+                valid, dcg / batch_idcg.clamp(min=1e-12), 0.0
+            ).sum()
+            ndcg_cnt_gpu = ndcg_cnt_gpu + valid.sum()
 
+    ndcg_cnt = int(ndcg_cnt_gpu.item())
     results: Dict[str, float] = {
-        f"ndcg@{ndcg_k}": ndcg_sum / max(ndcg_user_count, 1),
+        f"ndcg@{ndcg_k}": float(ndcg_sum_gpu.item()) / max(ndcg_cnt, 1),
         "test_rmse": compute_test_rmse(model, user_csr, dataset, device, x_all=x_all),
     }
     if target_item is not None:
-        results[f"hr@{hr_k}"] = hr_hits / max(hr_user_count, 1)
+        results[f"hr@{hr_k}"] = float(hr_hits_gpu.item()) / max(num_eval, 1)
 
     return results

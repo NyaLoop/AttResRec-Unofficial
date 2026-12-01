@@ -128,24 +128,26 @@ def estimate_user_credibility(
     )
     B_T = B.T.tocsc()  # (num_active, L) — 행렬곱 A_chunk @ B_T 효율화
 
-    # 유저-아이템 희소 이진 행렬 A: shape = (N, num_active)
+    # 유저-아이템 희소 이진 행렬 A: shape = (N, num_active) — 벡터화 구축 (파이썬 루프 제거!)
     # 동시에 각 유저의 원래 구매 이력 크기 |I(u)|도 기록합니다 (Eq. 10 분모에 필요).
-    user_lens = np.zeros(num_users, dtype=np.int64)
-    a_rows: List[int] = []
-    a_cols: List[int] = []
-    for u, items in enumerate(user_items):
-        uniq = np.unique(items)
-        user_lens[u] = len(uniq)
-        for item in uniq:
-            col = item_to_col.get(int(item))
-            if col is not None:
-                a_rows.append(u)
-                a_cols.append(col)
-
-    A = csr_matrix(
-        (np.ones(len(a_rows), dtype=np.int32), (a_rows, a_cols)),
-        shape=(num_users, num_active),
-    )
+    lengths = np.fromiter((len(items) for items in user_items), dtype=np.int64, count=num_users)
+    total_nnz = int(lengths.sum())
+    if total_nnz == 0:
+        user_lens = np.zeros(num_users, dtype=np.int64)
+        A = csr_matrix((num_users, num_active), dtype=np.int32)
+    else:
+        all_rows = np.repeat(np.arange(num_users, dtype=np.int64), lengths)
+        all_cols = np.concatenate([items for items in user_items if len(items) > 0]).astype(
+            np.int64, copy=False
+        )
+        full_csr = csr_matrix(
+            (np.ones(total_nnz, dtype=np.int32), (all_rows, all_cols)),
+            shape=(num_users, num_items),
+        )
+        full_csr.sum_duplicates()
+        full_csr.data[:] = 1
+        user_lens = np.diff(full_csr.indptr).astype(np.int64)
+        A = full_csr[:, active_items].tocsr()
 
     # 3. 청크(chunk) 단위로 A @ B_T를 계산하여 메모리 폭발 없이 C_P(u) 및 δ_u^raw 산출 (Eq. 9, 10)
     raw_cred = np.zeros(num_users, dtype=np.float64)
