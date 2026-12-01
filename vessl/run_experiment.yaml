@@ -1,5 +1,5 @@
 # ==============================================================================
-# VESSL Run 설정 파일: ML-1M / Amazon Music / ML-25M 본 실험 (A100 1장)
+# VESSL Run 설정 파일: Amazon Music / ML-25M 본 실험 (A100 1장)
 # ------------------------------------------------------------------------------
 # 실행 방법:
 #   vessl run create -f vessl/run_experiment.yaml
@@ -31,6 +31,5 @@ run:
       pip install --no-cache-dir -r requirements.txt
       chmod +x run.sh
       # 원하는 데이터셋 1개만 주석 해제해서 실행하세요!
-      # DEVICE=cuda OUT_DIR=/output/ml1m ./run.sh ml1m
-      DEVICE=cuda DATA_DIR=/data/amazon-music OUT_DIR=/output/amazon ./run.sh amazon
+      DEVICE=cuda DATA_DIR=/data/amazon-music/Small_Musical_Instruments_5.json.gz OUT_DIR=/output/amazon ./run.sh amazon
       # DEVICE=cuda DATA_DIR=/data/ml-25m OUT_DIR=/output/ml25m ./run.sh ml25m

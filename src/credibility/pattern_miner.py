@@ -109,18 +109,18 @@ def mine_cooccurrence_patterns(
     # 크기: (전체 유저 수 N) × (빈발 단일 아이템 수 M_freq)
     sparse_mat = csr_matrix((data, (rows, cols)), shape=(num_users, len(freq_items)), dtype=bool)
 
-    # mlxtend의 fpgrowth는 bool 타입의 Pandas DataFrame(또는 Sparse DataFrame)을 입력으로 받습니다.
-    col_names = [int(item_id) for item_id in freq_items]
-    df_sparse = pd.DataFrame.sparse.from_spmatrix(sparse_mat, columns=col_names)
+    # mlxtend의 fpgrowth는 bool 타입의 Pandas Sparse DataFrame에서 정수 컬럼명이 0부터 시작해야 합니다.
+    # (희소 데이터셋에서 0번 아이템이 필터링되면 기존 item_id 컬럼명이 0으로 시작하지 않아 ValueError 발생)
+    # 따라서 기본 RangeIndex(0 ~ len(freq_items)-1)로 fpgrowth를 실행한 뒤 원래 아이템 ID(freq_items[idx])로 복원합니다.
+    df_sparse = pd.DataFrame.sparse.from_spmatrix(sparse_mat)
 
     # ------------------------------------------------------------------
     # Step 3: FP-Growth 실행 및 크기 >= 2 패턴만 필터링 (Eq. 8)
     # ------------------------------------------------------------------
-    # use_colnames=True 로 설정하면 반환된 frozenset 안에 원래 아이템 ID가 그대로 들어있습니다.
     freq_df = fpgrowth(
         df_sparse,
         min_support=min_support,
-        use_colnames=True,
+        use_colnames=False,
         max_len=max_pattern_len,
     )
 
@@ -132,7 +132,7 @@ def mine_cooccurrence_patterns(
     supports: List[float] = []
     for sup, itemset in zip(freq_df["support"].to_numpy(), freq_df["itemsets"]):
         if len(itemset) >= 2:
-            patterns.append(tuple(sorted(int(x) for x in itemset)))
+            patterns.append(tuple(sorted(int(freq_items[idx]) for idx in itemset)))
             supports.append(float(sup))
 
     if verbose:

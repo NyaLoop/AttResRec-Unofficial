@@ -2,13 +2,13 @@
 ================================================================================
 src/data/loader.py — 데이터셋 다운로드, 전처리, Train/Test 분할 모듈
 --------------------------------------------------------------------------------
-지원하는 데이터셋:
+지원하는 데이터셋 (3종):
 1. ml-100k      : MovieLens-100K (자동 다운로드 지원, 943명 / 1,682개 / 10만 평점)
-2. amazon-music : Amazon Musical Instruments 5-core (논문 공식 데이터셋 #1)
-3. ml-25m       : MovieLens-25M (논문 공식 데이터셋 #2; ML-20M도 동일 포맷)
+2. amazon-music : Small Amazon Musical Instruments 5-core (27,530명 / 10,620개 / 231,392 평점)
+3. ml-25m       : MovieLens-25M (162,541명 / 59,047개 / 2,500만 평점)
 
 주요 처리 흐름:
-  원본 파일 읽기 → (옵션) 최소 상호작용 수 필터링 → ID를 0부터 시작하는 연속 정수로 변환
+  원본 파일 읽기 → 결측치·중복 제거 → (옵션) 평점 정수 반올림 → ID를 0부터 시작하는 연속 정수로 변환
   → 유저별 Train/Test 분할 → SVD++ / AttResRec / 평가 지표가 바로 쓸 수 있는 구조체 반환
 ================================================================================
 """
@@ -30,15 +30,10 @@ import numpy as np
 import pandas as pd
 
 # GroupLens 공식 다운로드 URL 목록
-# MovieLens는 버전마다 파일 형식과 구분자가 조금씩 다릅니다:
-# - ml-100k       : u.data      (탭 '\t' 구분, 헤더 없음)
-# - ml-1m / 10m   : ratings.dat ('::' 구분, 헤더 없음, ml-1m.zip 내부에 포함)
-# - ml-20m / 25m  : ratings.csv (쉼표 ',' 구분, 헤더 있음, ml-25m.zip 내부에 포함)
+# - ml-100k : u.data      (탭 '\t' 구분, 헤더 없음)
+# - ml-25m  : ratings.csv (쉼표 ',' 구분, 헤더 있음, ml-25m.zip 내부에 포함)
 MOVIELENS_URLS = {
     "ml-100k": "https://files.grouplens.org/datasets/movielens/ml-100k/u.data",
-    "ml-1m": "https://files.grouplens.org/datasets/movielens/ml-1m.zip",
-    "ml-10m": "https://files.grouplens.org/datasets/movielens/ml-10m.zip",
-    "ml-20m": "https://files.grouplens.org/datasets/movielens/ml-20m.zip",
     "ml-25m": "https://files.grouplens.org/datasets/movielens/ml-25m.zip",
 }
 
@@ -171,7 +166,7 @@ def _find_or_prepare_file(
     if nested_path.exists():
         return nested_path
 
-    # 3) 폴더 안에 .zip 파일이 이미 놓여 있는 경우 (예: ml-25m.zip, ml-20m.zip, ml-100k.zip)
+    # 3) 폴더 안에 .zip 파일이 이미 놓여 있는 경우 (예: ml-25m.zip, ml-100k.zip)
     ## 폴더 안에 zip만 있는 경우
     zip_candidates = [data_dir / f"{dataset_name}.zip"] + sorted(data_dir.glob("*.zip"))
     existing_zip = next((z for z in zip_candidates if z.exists()), None)
@@ -204,7 +199,7 @@ def _find_or_prepare_file(
 
 def _find_amazon_file(data_dir: Path) -> Path:
     """
-    Amazon 리뷰 데이터 파일(.json.gz / .json / .csv)을 찾습니다.
+    Small Amazon Musical Instruments 5-core 파일(.json.gz / .json)을 찾습니다.
     - data_dir이 파일 경로 자체라면 그대로 사용합니다.
     - 디렉터리라면 알려진 파일명 → 임의의 *.json.gz → *.json 순으로 탐색합니다.
     """
@@ -213,12 +208,10 @@ def _find_amazon_file(data_dir: Path) -> Path:
 
     if data_dir.is_dir():
         candidates = [
-            data_dir / "Musical_Instruments_5.json.gz",
             data_dir / "Small_Musical_Instruments_5.json.gz",
+            data_dir / "Musical_Instruments_5.json.gz",
+            data_dir / "Small_Musical_Instruments_5.json",
             data_dir / "Musical_Instruments_5.json",
-            data_dir / "All_Amazon_Review_5.json.gz",
-            data_dir / "All_Amazon_Review_5.json",
-            data_dir / "ratings.csv",
         ]
         found = next((p for p in candidates if p.is_file()), None)
         if found is not None:
@@ -233,22 +226,15 @@ def _find_amazon_file(data_dir: Path) -> Path:
             return json_files[0]
 
     raise FileNotFoundError(
-        f"Amazon 리뷰 데이터 파일(.json.gz / .json / ratings.csv)을 찾을 수 없습니다 ({data_dir}).\n"
-        "All_Amazon_Review_5.json.gz 또는 Musical_Instruments_5.json.gz 등의 파일을 배치하거나 "
-        "data_dir / DATA_DIR 경로를 확인해 주세요."
+        f"Small Amazon Music 데이터 파일(.json.gz / .json)을 찾을 수 없습니다 ({data_dir}).\n"
+        "Small_Musical_Instruments_5.json.gz 파일을 배치하거나 data_dir / DATA_DIR 경로를 확인해 주세요."
     )
 
 
-def _read_amazon_json_lines(
-    file_path: Path,
-    max_rows: Optional[int] = None,
-) -> pd.DataFrame:
+def _read_amazon_json_lines(file_path: Path) -> pd.DataFrame:
     """
-    Amazon JSON Lines(.json.gz 또는 .json) 파일을 스트리밍 방식으로 메모리 효율적으로 읽습니다.
-    - 문자열 ID(reviewerID/user_id, asin/parent_asin)를 읽으면서 즉시 정수 ID로 매핑하여
-      대용량 파일(예: 24GB All_Amazon_Review_5.json.gz)에서도 메모리 사용량을 크게 줄입니다.
-    - Amazon 2014/2018 포맷(reviewerID, asin, overall)과
-      Amazon 2023 포맷(user_id, parent_asin/asin, rating)을 모두 지원합니다.
+    Small Amazon Musical Instruments 5-core JSON Lines(.json.gz 또는 .json) 파일을 읽습니다.
+    - 각 줄의 (reviewerID, asin, overall) 필드를 스트리밍으로 읽어 정수 ID 배열로 변환합니다.
     """
     is_gzip = file_path.suffix.lower() == ".gz"
     user_map: Dict[str, int] = {}
@@ -257,9 +243,8 @@ def _read_amazon_json_lines(
     item_arr = array.array("i")
     rating_arr = array.array("f")
     skipped = 0
-    log_interval = 5_000_000
 
-    print(f"[로더] Amazon JSON 파일 읽는 중: {file_path}" + (f" (max_rows={max_rows:,})" if max_rows else ""))
+    print(f"[로더] Amazon JSON 파일 읽는 중: {file_path}")
 
     raw_stream = gzip.open(file_path, "rb") if is_gzip else file_path.open("rb")
     try:
@@ -274,17 +259,8 @@ def _read_amazon_json_lines(
                     continue
 
                 user_key = rec.get("reviewerID")
-                if user_key is None:
-                    user_key = rec.get("user_id") if "user_id" in rec else rec.get("user")
-
                 item_key = rec.get("asin")
-                if item_key is None:
-                    item_key = rec.get("parent_asin") if "parent_asin" in rec else rec.get("item")
-
                 rating_val = rec.get("overall")
-                if rating_val is None:
-                    rating_val = rec.get("rating")
-
                 if user_key is None or item_key is None or rating_val is None:
                     skipped += 1
                     continue
@@ -302,21 +278,12 @@ def _read_amazon_json_lines(
                 user_arr.append(uid)
                 item_arr.append(iid)
                 rating_arr.append(float(rating_val))
-
-                n_loaded = len(user_arr)
-                if n_loaded % log_interval == 0:
-                    print(
-                        f"  ... {n_loaded:,}개 리뷰 로드 완료 "
-                        f"(유저 {len(user_map):,}명, 아이템 {len(item_map):,}개)"
-                    )
-                if max_rows is not None and n_loaded >= max_rows:
-                    break
     finally:
         raw_stream.close()
 
     if len(user_arr) == 0:
         raise ValueError(
-            f"'{file_path}'에서 유효한 (reviewerID/user_id, asin/parent_asin, overall/rating) 레코드를 찾지 못했습니다."
+            f"'{file_path}'에서 유효한 (reviewerID, asin, overall) 레코드를 찾지 못했습니다."
         )
 
     if skipped > 0:
@@ -335,15 +302,15 @@ def _read_amazon_json_lines(
     )
 
 
-## ML-100k부터 ML-25M, amazon-music까지 데이터셋을 전처리 하는 과정
+## ML-100K, ML-25M, Small Amazon Music 3종 데이터셋을 읽어오는 과정
 def _read_raw_dataframe(
     dataset_name: str,
     data_dir: Path,
     auto_download: bool = True,
-    max_rows: Optional[int] = None,
 ) -> pd.DataFrame:
     """
     데이터셋 이름에 따라 원본 파일을 읽어 표준 컬럼 ['user', 'item', 'rating'] DataFrame으로 반환합니다.
+    지원 데이터셋: ml-100k, ml-25m, amazon-music
     """
     name = dataset_name.lower()
 
@@ -360,65 +327,36 @@ def _read_raw_dataframe(
             sep="\t",
             names=["user", "item", "rating", "timestamp"],
             usecols=["user", "item", "rating"],
+            dtype={"user": np.int32, "item": np.int32, "rating": np.float32},
         )
         return df
 
-    elif name in ("ml-1m", "ml-10m"):
-        # ML-1M / ML-10M은 users.dat, movies.dat, ratings.dat, README 로 구성되어 있으며,
-        # SVD++와 AttResRec은 오직 (유저ID, 아이템ID, 평점)만 쓰므로 ratings.dat 1개만 읽습니다!
-        # 주의: 구분자가 2글자('::')이므로 pandas에서 engine="python"을 지정해야 합니다.
-        dat_path = _find_or_prepare_file(
-            data_dir=data_dir,
-            target_filename="ratings.dat",
-            dataset_name=name,
-            auto_download=auto_download,
-        )
-        df = pd.read_csv(
-            dat_path,
-            sep="::",
-            engine="python",
-            names=["user", "item", "rating", "timestamp"],
-            usecols=["user", "item", "rating"],
-        )
-        return df
-
-    elif name in ("ml-25m", "ml-20m"):
-        # ratings.csv가 이미 있거나, ml-25m.zip / ml-20m.zip이 있으면 자동으로 꺼내서 읽습니다.
+    elif name == "ml-25m":
+        # ratings.csv가 이미 있거나, ml-25m.zip이 있으면 자동으로 꺼내서 읽습니다.
         csv_path = _find_or_prepare_file(
             data_dir=data_dir,
             target_filename="ratings.csv",
-            dataset_name=name,
+            dataset_name="ml-25m",
             auto_download=auto_download,
         )
         # ratings.csv 컬럼: userId,movieId,rating,timestamp
         df = pd.read_csv(
             csv_path,
             usecols=["userId", "movieId", "rating"],
+            dtype={"userId": np.int32, "movieId": np.int32, "rating": np.float32},
         ).rename(columns={"userId": "user", "movieId": "item"})
         return df
 
-    elif name in ("amazon-music", "amazon", "amazon-all", "amazon-review"):
-        # UCSD Amazon 리뷰 데이터셋(.json.gz / .json / .csv)을 자동 탐색해 스트리밍 로드합니다.
+    elif name == "amazon-music":
+        # Small Amazon Musical Instruments 5-core (.json.gz / .json) 로드
         found = _find_amazon_file(data_dir)
-
-        if found.suffix.lower() == ".csv":
-            df = pd.read_csv(found, nrows=max_rows)
-            col_map = {}
-            for c in df.columns:
-                cl = c.lower()
-                if cl in ("userid", "reviewerid", "user_id", "user"):
-                    col_map[c] = "user"
-                elif cl in ("itemid", "asin", "parent_asin", "item"):
-                    col_map[c] = "item"
-                elif cl in ("rating", "overall"):
-                    col_map[c] = "rating"
-            return df.rename(columns=col_map)[["user", "item", "rating"]]
-
-        # .json.gz 또는 .json (JSON Lines: 1줄에 리뷰 JSON 1개) 스트리밍 읽기
-        return _read_amazon_json_lines(found, max_rows=max_rows)
+        return _read_amazon_json_lines(found)
 
     else:
-        raise ValueError(f"지원하지 않는 데이터셋 이름입니다: {dataset_name}")
+        raise ValueError(
+            f"지원하지 않는 데이터셋 이름입니다: {dataset_name} "
+            "(지원 목록: ml-100k, ml-25m, amazon-music)"
+        )
 
 
 ## 이 부분은 논문에 나오지 않은거라 일단 주석처리
@@ -471,26 +409,25 @@ def load_dataset(
     min_rating = float(ds_cfg.get("min_rating", 1.0))
     ## 소수점 평점 int로 바꿀지 여부
     round_to_int = bool(ds_cfg.get("round_ratings_to_int", False))
-    max_rows_cfg = ds_cfg.get("max_rows", None)
-    max_rows = int(max_rows_cfg) if max_rows_cfg is not None else None
     seed = int(cfg.get("seed", 42))
 
     # 1. 원본 데이터 읽기
     ## 위에 있는 함수이다.
-    ## 이걸 이용해서 ML-?? or Amazon 데이터를 data_dir에 가져온다.
-    df = _read_raw_dataframe(name, data_dir, auto_download=auto_download, max_rows=max_rows)
+    ## 이걸 이용해서 ML-100K, ML-25M, Small Amazon Music 데이터를 data_dir에서 가져온다.
+    df = _read_raw_dataframe(name, data_dir, auto_download=auto_download)
 
-    # 같은 (user, item) 쌍이 중복 기록된 경우 마지막 평점만 남김
-    ## 그 중 중복인 것은 drop_duplicates()로 지워준다.(pandas 행렬이다)
-    df = df.drop_duplicates(subset=["user", "item"], keep="last")
+    # 결측치 제거 및 같은 (user, item) 쌍이 중복 기록된 경우 마지막 평점만 남김
+    ## 그 중 결측치/중복인 것은 제거한다.(pandas DataFrame)
+    df = df.dropna(subset=["user", "item", "rating"])
+    df = df.drop_duplicates(subset=["user", "item"], keep="last").copy()
 
     # 논문 Section V-A는 1~5 정수 평점을 가정하므로, ML-25M의 0.5 단위 평점을 옵션으로 반올림 가능
     ## 만약 반올림 변수가 True이면 
-    ## "rating" 부분의 모든 부분을 .astype(float)으로 실수로 변경 후
+    ## "rating" 부분의 모든 부분을 .astype(np.float32)으로 실수로 변경 후
     ## rint()로 가까운 정수로 반올림 해준다. 그리고
     ## clip으로 최소 min_rating, 최대 max_rating으로 맞춰준다.
     if round_to_int:
-        df["rating"] = np.clip(np.rint(df["rating"].astype(float)), min_rating, max_rating)
+        df["rating"] = np.clip(np.rint(df["rating"].astype(np.float32)), min_rating, max_rating)
 
     # 2. 최소 상호작용 수 필터링
     ## 아래 이 부분 주석처리해서 사용하지 않음

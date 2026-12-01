@@ -6,7 +6,6 @@
 #   ./run.sh test          # 논문 Fig. 3 / CHL / CW-SGD 단위 테스트 (1초)
 #   ./run.sh ml100k        # ML-100K 전체 비교 (SVD++ vs AttResRec) + 그래프 자동 생성
 #   ./run.sh ml100k-fast   # ML-100K 빠른 확인용 (타겟 3개, 2%/10%/14%) + 그래프
-#   ./run.sh ml1m          # ML-1M 전체 비교 + 그래프
 #   ./run.sh amazon        # Amazon Musical Instruments 전체 비교 + 그래프
 #   ./run.sh ml25m         # ML-25M 전체 비교 + 그래프
 #   ./run.sh svdpp         # 순수 SVD++ 단독 실행 (ML-100K)
@@ -85,11 +84,6 @@ case "${MODE}" in
       --epochs 20
     ;;
 
-  ml1m)
-    OUT_DIR="${OUT_DIR:-outputs/ml1m}"
-    run_compare_and_plot "configs/ml1m.yaml" "${OUT_DIR}"
-    ;;
-
   amazon)
     OUT_DIR="${OUT_DIR:-outputs/amazon_music}"
     run_compare_and_plot "configs/amazon_music.yaml" "${OUT_DIR}"
@@ -125,7 +119,6 @@ case "${MODE}" in
   ./run.sh test          논문 Fig. 3 및 수식 단위 테스트
   ./run.sh ml100k-fast   ML-100K 빠른 확인 (2%/10%/14%, 타겟 3개) + 그래프
   ./run.sh ml100k        ML-100K 논문 전체 설정 (1%~14%, 타겟 10개) + 그래프
-  ./run.sh ml1m          ML-1M 논문 전체 설정 + 그래프
   ./run.sh amazon        Amazon Musical Instruments 전체 설정 + 그래프
   ./run.sh ml25m         ML-25M 전체 설정 + 그래프
   ./run.sh svdpp         순수 SVD++ 단독 실행

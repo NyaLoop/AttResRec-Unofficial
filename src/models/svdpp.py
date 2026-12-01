@@ -65,7 +65,7 @@ class GPUUserItemCSR:
     학습 루프 안에서 CPU↔GPU 통신을 완전히 제거합니다!
     """
 
-    # 전체 상호작용 수가 이 값 이하(ML-100K, ML-1M, Amazon Music)면
+    # 전체 상호작용 수가 이 값 이하(ML-100K, Amazon Music)면
     # 매 배치 CPU 동기화 0회로 전체 유저 EmbeddingBag을 GPU에서 한 번에 계산하는 초고속 경로 사용
     FULL_BAG_NNZ_LIMIT = 1_500_000
 
