@@ -11,7 +11,7 @@ seed: 42
 
 dataset:
   name: "ml-25m"
-  data_dir: "datasets/ml-25m"
+  data_dir: "/data/ml-25m"          # VESSL 마운트 경로 (로컬 실행 시 DATA_DIR=datasets/ml-25m ./run.sh ml25m)
   auto_download: false              # 25M 파일은 용량이 크므로 VESSL Volume(/data)에 미리 업로드
   test_ratio: 0.2
   apply_k_core: false               # 논문 원본 유저(162,541) / 영화(59,047) 수 유지
