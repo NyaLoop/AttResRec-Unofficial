@@ -214,6 +214,7 @@ def _find_amazon_file(data_dir: Path) -> Path:
     if data_dir.is_dir():
         candidates = [
             data_dir / "Musical_Instruments_5.json.gz",
+            data_dir / "Small_Musical_Instruments_5.json.gz",
             data_dir / "Musical_Instruments_5.json",
             data_dir / "All_Amazon_Review_5.json.gz",
             data_dir / "All_Amazon_Review_5.json",

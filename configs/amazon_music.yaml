@@ -11,7 +11,7 @@ seed: 42
 
 dataset:
   name: "amazon-music"
-  data_dir: "/data/amazon-music"              # 파일 경로 직접 지정(예: datasets/All_Amazon_Review_5.json.gz) 또는 디렉터리 지정 가능
+  data_dir: "/data/amazon-music/Small_Musical_Instruments_5.json.gz"  # VESSL 마운트 경로 (로컬 실행 시 DATA_DIR=datasets ./run.sh amazon)
   auto_download: false              # Amazon 데이터는 직접 받아 VESSL Volume(/data)에 배치 권장
   # max_rows: 200000                # 대용량 .json.gz 빠른 테스트/샘플링 시 주석 해제
   test_ratio: 0.2
