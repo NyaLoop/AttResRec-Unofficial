@@ -169,27 +169,41 @@ def generate_push_attack(
             )
 
         elif attack_type == "bandwagon":
-            # Bandwagon Attack (논문 Section II-B 정의):
-            # 인기 아이템을 중심으로 필러를 구성하고, 평점은 해당 아이템의 정규분포에서 샘플링합니다.
-            # [주의] 모든 악성 유저가 100% 똑같은 상위 num_fillers개만 고정으로 평가하면
-            # 현실과 다른 거대한 동일 클리크(2^|I_F| 패턴 폭발)가 생기므로,
-            # 인기 상위 풀(상위 max(3*num_fillers, 전체의 15%))에서 악성 유저마다 무작위 추출합니다.
-            # 이렇게 하면 인기 아이템 위주의 자연스러운 위장 + 논문 Fig. 10(c)의 분산 특성이 재현됩니다.
+            # 표준 Bandwagon Attack (논문 Section II-B, Mobasher et al. [32] / Burke et al. [29] 준용):
+            # - 소수의 최상위 인기 아이템(Selected items: 최대 5개)을 상위 5% 인기 풀에서 선택
+            # - 나머지 필러는 일반 아이템에서 무작위 선택(Random fillers)
+            # - 모든 필러 평점은 각 아이템의 정규분포 N(r_bar_i, s_i)에서 샘플링
+            # → 논문 Fig. 10(c)처럼 악성 유저가 소수 인기 패턴에 걸쳐 δ_u 분산이 소폭 증가하되,
+            #   공격자끼리의 인위적 거대 클리크(FP-Growth 폭발)는 발생하지 않습니다.
+            n_selected = max(1, min(5, int(round(num_fillers * 0.10)), num_fillers))
+            n_random = num_fillers - n_selected
+
             pop_pool_size = min(
                 len(popular_non_target),
-                max(num_fillers * 3, int(round(num_items * 0.15))),
+                max(n_selected * 5, int(round(num_items * 0.05))),
             )
             pop_pool = popular_non_target[:pop_pool_size]
-            fillers = rng.choice(pop_pool, size=num_fillers, replace=False)
+            selected_items = rng.choice(pop_pool, size=n_selected, replace=False)
+
+            if n_random > 0:
+                rem_mask = np.ones(num_items, dtype=bool)
+                rem_mask[target_item] = False
+                rem_mask[selected_items] = False
+                rem_pool = np.flatnonzero(rem_mask)
+                rand_items = rng.choice(rem_pool, size=min(n_random, len(rem_pool)), replace=False)
+                fillers = np.concatenate([selected_items, rand_items])
+            else:
+                fillers = selected_items
+
             f_ratings = rng.normal(
                 loc=item_means[fillers],
                 scale=item_stds[fillers],
             )
 
-        # 생성된 연속 정규분포 평점을 [1, 5] 정수 평점 척도로 반올림 및 클리핑
-        f_ratings = np.clip(np.rint(f_ratings), dataset.min_rating, dataset.max_rating).astype(
-            np.float32
-        )
+        # 생성된 연속 정규분포 평점을 [1, 5] 정수 평점 척도로 일반 사사오입 및 클리핑
+        f_ratings = np.clip(
+            np.floor(f_ratings + 0.5), dataset.min_rating, dataset.max_rating
+        ).astype(np.float32)
 
         # 타겟 아이템(i^T)에는 Push Attack이므로 최고 평점 r_max (5.0) 부여
         profile_items = np.concatenate([fillers, np.array([target_item], dtype=np.int64)])

@@ -12,7 +12,8 @@ dataset:
   data_dir: "datasets/ml-100k"      # 로컬/VESSL 경로 (CLI --data_dir 로 덮어쓰기 가능)
   auto_download: true               # 파일이 없으면 GroupLens에서 자동 다운로드
   test_ratio: 0.2                   # 유저별 평점의 20%를 테스트셋으로 분리
-  min_user_ratings: 5               # 필터링 기준 (ML-100K는 기본적으로 유저당 20개 이상)
+  apply_k_core: false               # 논문 원본 유저/아이템 수 유지를 위해 기본 비활성화
+  min_user_ratings: 5               # apply_k_core=true 일 때만 적용 (ML-100K는 기본적으로 유저당 20개 이상)
   min_item_ratings: 1
   max_rating: 5.0                   # 평점 최댓값 (Push Attack 주입 평점 및 CHL 정규화 기준)
   min_rating: 1.0                   # 평점 최솟값
@@ -20,10 +21,10 @@ dataset:
 credibility:
   # Phase 1: 동시 출현 패턴 마이닝(FP-Growth) 및 사용자 신뢰도 계산 설정
   # [중요] ML-100K(Train 80%)에서는 ρ=0.15이면 공격 비율이 커질수록 패턴 수가 150개 미만으로
-  # 급감해 악성 유저 δ_u 하한이 0.31까지 올라갑니다. ρ=0.10으로 두면 약 2,000~3,500개 패턴이
+  # 급감해 악성 유저 δ_u 하한이 0.31까지 올라갑니다. ρ=0.10으로 두면 약 2,000~4,000개 패턴이
   # 유지되어 논문 Fig. 10처럼 악성 유저 δ_u ≈ 0.005, 정상 유저 δ_u ≈ 0.7로 깔끔하게 분리됩니다!
   min_support: 0.10                 # 최소 지지도 ρ (ML-100K 최적 권장값: 0.10)
-  max_pattern_len: 4                # 패턴 최대 길이 제한 (너무 길면 조합 폭발 방지; None이면 무제한)
+  max_pattern_len: null             # 논문 Eq. (8): 길이 상한 없이 모든 빈발 동시 출현 패턴(|P_k|>=2) 추출
   sigmoid_scale: 10.0               # Eq. (12) Shifted Logistic 기울기 s (논문 기본값: 10)
   chunk_size: 1024                  # 희소 행렬 곱으로 C_P(u) 계산 시 배치 크기
 
@@ -34,9 +35,9 @@ model:
   lr_decay: 0.9                     # 매 에폭마다 학습률 감쇠 비율 (논문: 0.9)
   reg_lambda: 0.015                 # L2 정규화 계수 λ (논문 Section IV-C: 0.015)
   epochs: 25                        # 전체 학습 에폭 수
-  batch_size: 1024                   # GPU 미니배치 크기 (reduction='sum' 기준 256~1024 권장, 기존 512였다.)
+  batch_size: 256                   # Per-sample SGD(Eq. 17~21)와 소수점 4자리 일치하면서 GPU 고속 유지
   loss_reduction: "sum"             # 'sum'은 논문의 샘플별(Per-sample) SGD 스케일과 일치
-  grad_clip: 5.0                    # 기울기 폭발 방지용 클리핑 상한 (안전장치)
+  grad_clip: null                   # 논문 Eq. (17)~(21) 준수: 인위적 그래디언트 클리핑 미사용 (CHL이 자체 상한 5δ_u 제공)
 
 attack:
   # Shilling Attack (Push Attack) 실험 설정 — 논문 Section V-B와 동일

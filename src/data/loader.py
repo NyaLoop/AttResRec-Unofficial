@@ -359,32 +359,31 @@ def _read_raw_dataframe(
         )
 
 
-## 이 부분은 논문에 나오지 않은거라 일단 주석처리
-# def _filter_k_core(
-#     df: pd.DataFrame,
-#     min_user_ratings: int,
-#     min_item_ratings: int,
-# ) -> pd.DataFrame:
-#     """
-#     평점 수가 너무 적은 유저/아이템을 반복 제거(k-core 필터링)합니다.
-#     유저를 지우면 어떤 아이템의 평점 수가 줄어들 수 있으므로, 더 이상 변하지 않을 때까지 반복합니다.
-#     """
-#     if min_user_ratings <= 1 and min_item_ratings <= 1:
-#         return df
-#
-#     prev_len = -1
-#     cur = df
-#     while len(cur) != prev_len:
-#         prev_len = len(cur)
-#         if min_user_ratings > 1:
-#             u_counts = cur["user"].value_counts()
-#             valid_u = u_counts[u_counts >= min_user_ratings].index
-#             cur = cur[cur["user"].isin(valid_u)]
-#         if min_item_ratings > 1:
-#             i_counts = cur["item"].value_counts()
-#             valid_i = i_counts[i_counts >= min_item_ratings].index
-#             cur = cur[cur["item"].isin(valid_i)]
-#     return cur
+def _filter_k_core(
+    df: pd.DataFrame,
+    min_user_ratings: int,
+    min_item_ratings: int,
+) -> pd.DataFrame:
+    """
+    평점 수가 기준 미만인 유저/아이템을 반복 제거(k-core 필터링)합니다.
+    configs/*.yaml에서 apply_k_core: true 로 지정한 경우에만 활성화됩니다.
+    """
+    if min_user_ratings <= 1 and min_item_ratings <= 1:
+        return df
+
+    prev_len = -1
+    cur = df
+    while len(cur) != prev_len:
+        prev_len = len(cur)
+        if min_user_ratings > 1:
+            u_counts = cur["user"].value_counts()
+            valid_u = u_counts[u_counts >= min_user_ratings].index
+            cur = cur[cur["user"].isin(valid_u)]
+        if min_item_ratings > 1:
+            i_counts = cur["item"].value_counts()
+            valid_i = i_counts[i_counts >= min_item_ratings].index
+            cur = cur[cur["item"].isin(valid_i)]
+    return cur
 
 
 def load_dataset(
@@ -402,7 +401,7 @@ def load_dataset(
     data_dir = Path(data_dir_override if data_dir_override else ds_cfg["data_dir"])
     auto_download = ds_cfg.get("auto_download", True)
     test_ratio = float(ds_cfg.get("test_ratio", 0.2))
-    ## 가장 적은 유저의 평가 수(유저가 준 평가 수) : 5, 가장 적은 아이템의 평가 수(아이템에 있는 평가 수) : 1
+    apply_k_core = bool(ds_cfg.get("apply_k_core", False))
     min_user_ratings = int(ds_cfg.get("min_user_ratings", 5))
     min_item_ratings = int(ds_cfg.get("min_item_ratings", 1))
     max_rating = float(ds_cfg.get("max_rating", 5.0))
@@ -421,17 +420,18 @@ def load_dataset(
     df = df.dropna(subset=["user", "item", "rating"])
     df = df.drop_duplicates(subset=["user", "item"], keep="last").copy()
 
-    # 논문 Section V-A는 1~5 정수 평점을 가정하므로, ML-25M의 0.5 단위 평점을 옵션으로 반올림 가능
-    ## 만약 반올림 변수가 True이면 
-    ## "rating" 부분의 모든 부분을 .astype(np.float32)으로 실수로 변경 후
-    ## rint()로 가까운 정수로 반올림 해준다. 그리고
-    ## clip으로 최소 min_rating, 최대 max_rating으로 맞춰준다.
+    # 논문 Section V-A는 1~5 정수 평점을 가정하므로, ML-25M의 0.5 단위 평점을 일반 사사오입(half-up)으로 변환
+    # (기존 np.rint의 짝수 반올림 편향 2.5→2, 4.5→4 대신 0.5→1, 1.5→2, 2.5→3, 3.5→4, 4.5→5 적용)
     if round_to_int:
-        df["rating"] = np.clip(np.rint(df["rating"].astype(np.float32)), min_rating, max_rating)
+        df["rating"] = np.clip(
+            np.floor(df["rating"].astype(np.float32) + 0.5),
+            min_rating,
+            max_rating,
+        )
 
-    # 2. 최소 상호작용 수 필터링
-    ## 아래 이 부분 주석처리해서 사용하지 않음
-    # df = _filter_k_core(df, min_user_ratings=min_user_ratings, min_item_ratings=min_item_ratings)
+    # 2. (선택) 최소 상호작용 수 k-core 필터링 — 기본값 apply_k_core=False (논문 원본 유저/아이템 수 유지)
+    if apply_k_core:
+        df = _filter_k_core(df, min_user_ratings=min_user_ratings, min_item_ratings=min_item_ratings)
 
     # 3. ID 재매핑 (예: 문자열 'A2B3C' 또는 띄엄띄엄 있는 숫자 → 0, 1, 2, ..., N-1)
     # PyTorch nn.Embedding(num_users, d)는 0부터 시작하는 연속된 정수 인덱스를 요구합니다!

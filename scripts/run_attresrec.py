@@ -79,7 +79,7 @@ def main() -> None:
     a_cfg = cfg["attack"]
 
     min_support = args.min_support if args.min_support is not None else float(c_cfg["min_support"])
-    max_pat_len = c_cfg.get("max_pattern_len", 4)
+    max_pat_len = c_cfg.get("max_pattern_len", None)
     sigmoid_scale = float(c_cfg.get("sigmoid_scale", 10.0))
     chunk_size = int(c_cfg.get("chunk_size", 1024))
 
@@ -124,7 +124,7 @@ def main() -> None:
         epochs=int(m_cfg["epochs"]),
         batch_size=int(m_cfg["batch_size"]),
         loss_reduction=str(m_cfg.get("loss_reduction", "sum")),
-        grad_clip=float(m_cfg.get("grad_clip", 5.0)),
+        grad_clip=float(m_cfg["grad_clip"]) if m_cfg.get("grad_clip") is not None else None,
         use_chl=use_chl,
         use_cw_sgd=use_cw_sgd,
         device=device,
@@ -192,7 +192,7 @@ def main() -> None:
             epochs=int(m_cfg["epochs"]),
             batch_size=int(m_cfg["batch_size"]),
             loss_reduction=str(m_cfg.get("loss_reduction", "sum")),
-            grad_clip=float(m_cfg.get("grad_clip", 5.0)),
+            grad_clip=float(m_cfg["grad_clip"]) if m_cfg.get("grad_clip") is not None else None,
             use_chl=use_chl,
             use_cw_sgd=use_cw_sgd,
             device=device,

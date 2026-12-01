@@ -63,7 +63,7 @@ def estimate_user_credibility(
     user_items: List[np.ndarray],
     num_items: int,
     min_support: float = 0.15,
-    max_pattern_len: Optional[int] = 4,
+    max_pattern_len: Optional[int] = None,
     sigmoid_scale: float = 10.0,
     chunk_size: int = 1024,
     verbose: bool = False,

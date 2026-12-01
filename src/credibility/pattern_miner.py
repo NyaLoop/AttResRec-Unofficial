@@ -32,7 +32,7 @@ def mine_cooccurrence_patterns(
     user_items: List[np.ndarray],
     num_items: int,
     min_support: float,
-    max_pattern_len: Optional[int] = 4,
+    max_pattern_len: Optional[int] = None,
     verbose: bool = False,
 ) -> Tuple[List[Tuple[int, ...]], np.ndarray]:
     """

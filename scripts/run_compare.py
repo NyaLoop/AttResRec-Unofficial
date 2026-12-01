@@ -55,13 +55,11 @@ from src.utils.io import (
     set_seed,
 )
 
-# 비교할 모델 사양 정의 (기본: 순수 SVD++ vs AttResRec)
-# ※ 논문의 Ablation Study(Table II: AttResRec-MSE, Table III: AttResRec-SGD)를
-#    추후 실행하고 싶으시면 아래 주석을 해제하시면 됩니다!
+# 비교할 모델 사양 정의 (논문 메인 비교 SVD++ vs AttResRec + Table II/III Ablation 2종 포함)
 MODEL_SPECS = {
     "SVD++": {"kind": "svdpp"},
-    # "AttResRec-MSE": {"kind": "attresrec", "use_chl": False, "use_cw_sgd": True},
-    # "AttResRec-SGD": {"kind": "attresrec", "use_chl": True, "use_cw_sgd": False},
+    "AttResRec-MSE": {"kind": "attresrec", "use_chl": False, "use_cw_sgd": True},
+    "AttResRec-SGD": {"kind": "attresrec", "use_chl": True, "use_cw_sgd": False},
     "AttResRec": {"kind": "attresrec", "use_chl": True, "use_cw_sgd": True},
 }
 
@@ -75,11 +73,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--models",
         nargs="+",
-        default=["SVD++", "AttResRec"],
-        # Ablation 포함 실행 시 위 MODEL_SPECS 주석 해제 후 아래처럼 사용:
-        # default=["SVD++", "AttResRec-MSE", "AttResRec-SGD", "AttResRec"],
+        default=["SVD++", "AttResRec-MSE", "AttResRec-SGD", "AttResRec"],
         choices=list(MODEL_SPECS.keys()),
-        help="비교할 모델 목록 선택 (기본: SVD++ AttResRec)",
+        help="비교할 모델 목록 선택 (기본: SVD++ AttResRec-MSE AttResRec-SGD AttResRec)",
     )
     parser.add_argument("--attack_types", nargs="+", default=None, help="공격 유형 덮어쓰기")
     parser.add_argument("--attack_sizes", nargs="+", type=float, default=None, help="공격 크기 덮어쓰기")
@@ -151,6 +147,8 @@ def _train_by_spec(
 ):
     """모델 이름에 따라 svdpp.py 또는 attresrec.py의 학습 함수를 호출합니다."""
     spec = MODEL_SPECS[model_name]
+    raw_gc = m_cfg.get("grad_clip", None)
+    grad_clip = float(raw_gc) if raw_gc is not None else None
     if spec["kind"] == "svdpp":
         return train_svdpp(
             train_users=train_users,
@@ -166,7 +164,7 @@ def _train_by_spec(
             epochs=epochs,
             batch_size=int(m_cfg["batch_size"]),
             loss_reduction=str(m_cfg.get("loss_reduction", "sum")),
-            grad_clip=float(m_cfg.get("grad_clip", 5.0)),
+            grad_clip=grad_clip,
             device=device,
             seed=seed,
             verbose=verbose,
@@ -189,7 +187,7 @@ def _train_by_spec(
             epochs=epochs,
             batch_size=int(m_cfg["batch_size"]),
             loss_reduction=str(m_cfg.get("loss_reduction", "sum")),
-            grad_clip=float(m_cfg.get("grad_clip", 5.0)),
+            grad_clip=grad_clip,
             use_chl=bool(spec["use_chl"]),
             use_cw_sgd=bool(spec["use_cw_sgd"]),
             device=device,
@@ -218,7 +216,7 @@ def _execute_single_target_trial(
 ) -> Tuple[int, Dict[str, Dict[str, float]], Optional[Tuple[np.ndarray, int]]]:
     """단일 (atk_type, atk_size, target_item) 시행을 수행합니다 (단일/병렬 워커 공용)."""
     min_support = float(c_cfg["min_support"])
-    max_pat_len = c_cfg.get("max_pattern_len", 4)
+    max_pat_len = c_cfg.get("max_pattern_len", None)
     sigmoid_scale = float(c_cfg.get("sigmoid_scale", 10.0))
     chunk_size = int(c_cfg.get("chunk_size", 1024))
     ndcg_k = int(e_cfg["ndcg_k"])
@@ -375,7 +373,7 @@ def main() -> None:
 
     epochs = args.epochs if args.epochs is not None else int(m_cfg["epochs"])
     min_support = float(c_cfg["min_support"])
-    max_pat_len = c_cfg.get("max_pattern_len", 4)
+    max_pat_len = c_cfg.get("max_pattern_len", None)
     sigmoid_scale = float(c_cfg.get("sigmoid_scale", 10.0))
     chunk_size = int(c_cfg.get("chunk_size", 1024))
 

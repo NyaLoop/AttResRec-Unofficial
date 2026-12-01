@@ -14,15 +14,17 @@ dataset:
   data_dir: "/data/amazon-music/Small_Musical_Instruments_5.json.gz"  # VESSL 마운트 경로 (로컬 실행 시 DATA_DIR=datasets ./run.sh amazon)
   auto_download: false              # Amazon 데이터는 직접 받아 VESSL Volume(/data)에 배치 권장
   test_ratio: 0.2
+  apply_k_core: false               # 논문 원본 유저(27,530) / 아이템(10,620) 수 유지
   min_user_ratings: 5
   min_item_ratings: 5
   max_rating: 5.0
   min_rating: 1.0
 
 credibility:
-  # Amazon Music은 밀도 0.08%로 매우 희소하므로 ML-25M보다 훨씬 낮은 ρ 필요
-  min_support: 0.005                # 데이터 확인 후 0.002 ~ 0.02 사이에서 튜닝
-  max_pattern_len: 4
+  # Amazon Music(밀도 0.075%)에서 14% 공격(filler 3%)의 가짜 쌍 지지도 상한은 0.14*0.03/1.14 ≈ 0.0037이므로
+  # ρ > 0.0037 조건을 만족하는 0.005를 사용해 악성 패턴 오염을 차단합니다.
+  min_support: 0.005
+  max_pattern_len: null             # 논문 Eq. (8): 길이 상한 없이 모든 빈발 패턴 추출
   sigmoid_scale: 10.0
   chunk_size: 2048
 
@@ -32,9 +34,9 @@ model:
   lr_decay: 0.9
   reg_lambda: 0.015
   epochs: 25
-  batch_size: 1024
+  batch_size: 512                   # 배치 내 중복 아이템 충돌 최소화 + A100 고속 유지
   loss_reduction: "sum"
-  grad_clip: 5.0
+  grad_clip: null                   # 논문 Eq. (17)~(21) 준수: 인위적 그래디언트 클리핑 미사용
 
 attack:
   types: ["average", "random", "bandwagon"]
