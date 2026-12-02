@@ -34,9 +34,10 @@ from scipy.sparse import csr_matrix
 
 from src.models.svdpp import (
     GPUUserItemCSR,
-    _apply_cached_implicit_update,
     _clip_grad_value_fast,
     _make_sgd_optimizer,
+    _resolve_koren_num_groups,
+    _train_koren_user_grouped,
     build_user_item_csr,
 )
 
@@ -298,10 +299,12 @@ def train_attresrec(
     seed: int = 42,
     verbose: bool = True,
     precomputed_csr: Optional[GPUUserItemCSR | csr_matrix] = None,
-    implicit_sub_epochs: Optional[int] = None,
+    num_user_groups: Optional[int] = None,
 ) -> Dict[str, object]:
     """
     AttResRec (CHL + CW-SGD) 학습 함수.
+    기본적으로 SVD++와 동일한 Koren (2008) 유저 그룹 분할 고속 알고리즘(1× NNZ)을 사용합니다.
+    (num_user_groups=0 지정 시 기존 배치별 Autograd 경로로 실행)
     """
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -331,150 +334,50 @@ def train_attresrec(
         user_csr = build_user_item_csr(user_train_items, num_items=num_items)
         gpu_csr = GPUUserItemCSR(user_csr, device)
 
-    u_tensor = torch.from_numpy(np.asarray(train_users, dtype=np.int64)).to(device)
-    i_tensor = torch.from_numpy(np.asarray(train_items, dtype=np.int64)).to(device)
-    r_tensor = torch.from_numpy(np.asarray(train_ratings, dtype=np.float32)).to(device)
     num_samples = len(train_ratings)
-
-    history: List[Dict[str, float]] = []
     do_clip = grad_clip is not None and grad_clip > 0
     clip_val = float(grad_clip) if do_clip else 0.0
     half_reg = 0.5 * reg_lambda
     use_sum = loss_reduction == "sum"
 
-    # 대규모 데이터셋(ML-25M 등 nnz > 200만)에서는 서브에폭 캐시형 고속 경로 자동 활성화
-    if implicit_sub_epochs is None:
-        sub_epochs = (
-            GPUUserItemCSR.DEFAULT_IMPLICIT_SUB_EPOCHS
-            if (gpu_csr.nnz > GPUUserItemCSR.CACHED_IMPLICIT_NNZ_THRESHOLD and not do_clip)
-            else 0
+    # Koren (2008) 유저 그룹 분할 고속 경로 (SVD++와 100% 동일한 공정 구조)
+    koren_groups = _resolve_koren_num_groups(
+        requested=num_user_groups,
+        num_users=num_users,
+        num_samples=num_samples,
+        batch_size=batch_size,
+        do_clip=do_clip,
+    )
+    if koren_groups > 0:
+        history = _train_koren_user_grouped(
+            model=model,
+            gpu_csr=gpu_csr,
+            train_users=train_users,
+            train_items=train_items,
+            train_ratings=train_ratings,
+            num_users=num_users,
+            num_items=num_items,
+            latent_dim=latent_dim,
+            lr=lr,
+            lr_decay=lr_decay,
+            reg_lambda=reg_lambda,
+            epochs=epochs,
+            batch_size=batch_size,
+            use_sum=use_sum,
+            num_groups=koren_groups,
+            device=device,
+            verbose=verbose,
+            tag=tag,
+            is_attresrec=True,
+            max_rating=max_rating,
         )
-    else:
-        sub_epochs = int(implicit_sub_epochs) if not do_clip else 0
-
-    if sub_epochs > 0:
-        sub_size = max(batch_size, (num_samples + sub_epochs - 1) // sub_epochs)
-        bu_w = model.user_bias.weight.data.squeeze(1)
-        bi_w = model.item_bias.weight.data.squeeze(1)
-        pu_w = model.user_factors.weight.data
-        qi_w = model.item_factors.weight.data
-        y_w = model.item_implicit.weight.data
-        cred_t = model.user_credibility
-        inv_sqrt_col = gpu_csr.inv_sqrt_len.unsqueeze(1)
-        grad_imp = torch.empty((num_users, latent_dim), dtype=y_w.dtype, device=device)
-        u_counts = torch.empty(num_users, dtype=torch.float32, device=device)
-        ones_buf = torch.ones(batch_size, dtype=torch.float32, device=device)
-        cur_lr = float(lr)
-
-        for epoch in range(1, epochs + 1):
-            model.train()
-            perm = torch.randperm(num_samples, device=device)
-            u_shuf = u_tensor[perm]
-            i_shuf = i_tensor[perm]
-            r_shuf = r_tensor[perm]
-
-            log_this_epoch = verbose and (epoch == 1 or epoch % 5 == 0 or epoch == epochs)
-            if log_this_epoch:
-                total_sq_err = torch.zeros((), device=device)
-                total_loss = torch.zeros((), device=device)
-
-            for sub_start in range(0, num_samples, sub_size):
-                sub_end = min(sub_start + sub_size, num_samples)
-                with torch.no_grad():
-                    if gpu_csr.nnz == 0:
-                        all_imp = torch.zeros((num_users, latent_dim), dtype=y_w.dtype, device=device)
-                        all_y_sq = torch.zeros(num_users, dtype=y_w.dtype, device=device) if log_this_epoch else None
-                    elif log_this_epoch:
-                        y_sq_col = y_w.pow(2).sum(dim=1, keepdim=True)
-                        y_aug = torch.cat([y_w, y_sq_col], dim=1)
-                        all_bag = F.embedding_bag(gpu_csr.indices, y_aug, gpu_csr.offsets, mode="sum")
-                        all_imp = all_bag[:, :-1] * inv_sqrt_col
-                        all_y_sq = all_bag[:, -1]
-                    else:
-                        all_imp = (
-                            F.embedding_bag(gpu_csr.indices, y_w, gpu_csr.offsets, mode="sum")
-                            * inv_sqrt_col
-                        )
-                        all_y_sq = None
-
-                    grad_imp.zero_()
-                    u_counts.zero_()
-
-                    for start in range(sub_start, sub_end, batch_size):
-                        end = min(start + batch_size, sub_end)
-                        bu = u_shuf[start:end]
-                        bi = i_shuf[start:end]
-                        br = r_shuf[start:end]
-                        bsz = int(bu.shape[0])
-                        inv_scale = 1.0 if use_sum else (1.0 / bsz)
-                        step_lr = cur_lr * inv_scale
-
-                        b_u = bu_w[bu]
-                        b_i = bi_w[bi]
-                        p_u = pu_w[bu]
-                        q_i = qi_w[bi]
-                        x_u = p_u + all_imp[bu]
-                        preds = model.mu + b_u + b_i + (q_i * x_u).sum(dim=1)
-                        errors = br - preds
-
-                        # Phase 2 (CHL, Eq. 15) + Phase 3 (CW-SGD, Eq. 17~21)
-                        delta_u = cred_t[bu]
-                        thr = max_rating * delta_u
-                        chl_grad = torch.clamp(errors, -thr, thr)
-                        w = delta_u * chl_grad
-
-                        # Eq. (17)~(20) 즉시 업데이트 (L2 정규화에는 δ_u를 곱하지 않음)
-                        bu_w.index_add_(0, bu, step_lr * (w - reg_lambda * b_u))
-                        bi_w.index_add_(0, bi, step_lr * (w - reg_lambda * b_i))
-                        w_col = w.unsqueeze(1)
-                        pu_w.index_add_(0, bu, step_lr * (w_col * q_i - reg_lambda * p_u))
-                        qi_w.index_add_(0, bi, step_lr * (w_col * x_u - reg_lambda * q_i))
-
-                        # Eq. (21) y_j용 기울기 및 감쇠 횟수 누적
-                        if use_sum:
-                            grad_imp.index_add_(0, bu, w_col * q_i)
-                            u_counts.index_add_(0, bu, ones_buf[:bsz])
-                        else:
-                            grad_imp.index_add_(0, bu, (w_col * inv_scale) * q_i)
-                            u_counts.index_add_(0, bu, ones_buf[:bsz] * inv_scale)
-
-                        if log_this_epoch:
-                            abs_e = errors.abs()
-                            chl_s = torch.where(
-                                abs_e <= thr,
-                                0.5 * errors.pow(2),
-                                thr * (abs_e - 0.5 * thr),
-                            )
-                            reg_s = (
-                                b_u.pow(2)
-                                + b_i.pow(2)
-                                + p_u.pow(2).sum(dim=1)
-                                + q_i.pow(2).sum(dim=1)
-                                + all_y_sq[bu]
-                            )
-                            total_sq_err = total_sq_err + errors.pow(2).sum()
-                            total_loss = total_loss + (delta_u * chl_s + half_reg * reg_s).sum()
-
-                _apply_cached_implicit_update(
-                    y_weight=y_w,
-                    gpu_csr=gpu_csr,
-                    grad_imp=grad_imp,
-                    u_counts=u_counts,
-                    lr=cur_lr,
-                    reg_lambda=reg_lambda,
-                )
-
-            cur_lr *= lr_decay
-            if log_this_epoch:
-                train_rmse = float(np.sqrt(total_sq_err.item() / num_samples))
-                avg_loss = float(total_loss.item() / num_samples)
-                history.append({"epoch": epoch, "loss": avg_loss, "train_rmse": train_rmse})
-                print(
-                    f"  [{tag}] Epoch {epoch:02d}/{epochs} | "
-                    f"Loss={avg_loss:.4f} | Train RMSE={train_rmse:.4f} | Next LR={cur_lr:.5f}"
-                )
-
         return {"model": model, "user_csr": gpu_csr, "history": history}
+
+    # [폴백 경로] num_user_groups=0 또는 grad_clip 사용 시 기존 배치별 Autograd 경로
+    u_tensor = torch.from_numpy(np.asarray(train_users, dtype=np.int64)).to(device)
+    i_tensor = torch.from_numpy(np.asarray(train_items, dtype=np.int64)).to(device)
+    r_tensor = torch.from_numpy(np.asarray(train_ratings, dtype=np.float32)).to(device)
+    history: List[Dict[str, float]] = []
 
     params = list(model.parameters())
     optimizer = _make_sgd_optimizer(params, lr=lr, device=device)

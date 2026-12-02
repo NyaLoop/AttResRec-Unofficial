@@ -20,10 +20,7 @@ dataset:
 
 credibility:
   # Phase 1: 동시 출현 패턴 마이닝(FP-Growth) 및 사용자 신뢰도 계산 설정
-  # [중요] ML-100K(Train 80%)에서는 ρ=0.15이면 공격 비율이 커질수록 패턴 수가 150개 미만으로
-  # 급감해 악성 유저 δ_u 하한이 0.31까지 올라갑니다. ρ=0.10으로 두면 약 2,000~4,000개 패턴이
-  # 유지되어 논문 Fig. 10처럼 악성 유저 δ_u ≈ 0.005, 정상 유저 δ_u ≈ 0.7로 깔끔하게 분리됩니다!
-  min_support: 0.10                 # 최소 지지도 ρ (ML-100K 최적 권장값: 0.10)
+  min_support: 0.20                 # 최소 지지도 ρ = 0.20 (논문 ML-25M 기준 통일)
   max_pattern_len: null             # 논문 Eq. (8): 길이 상한 없이 모든 빈발 동시 출현 패턴(|P_k|>=2) 추출
   sigmoid_scale: 10.0               # Eq. (12) Shifted Logistic 기울기 s (논문 기본값: 10)
   chunk_size: 1024                  # 희소 행렬 곱으로 C_P(u) 계산 시 배치 크기
@@ -43,8 +40,8 @@ attack:
   # Shilling Attack (Push Attack) 실험 설정 — 논문 Section V-B와 동일
   types: ["average", "random", "bandwagon"]
   attack_sizes: [0.01, 0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.14]  # 논문: {1%, 2%, 4%, 6%, 8%, 10%, 12%, 14%}
-  filler_size: 0.03                       # 논문 필러 크기 범위 {1%, 3%, 5%, 7%} 중 기본 3%
-  num_target_items: 10                    # 논문 Section V-B: 10회 독립 시행 평균
+  filler_size: 0.03                       # 필러 크기 3% 고정
+  num_target_items: 20                    # 논문 Section V-B: 랜덤 타겟 아이템 20개
   target_selection: "random"              # 논문: 무작위 타겟 아이템 선정
 
 evaluation:

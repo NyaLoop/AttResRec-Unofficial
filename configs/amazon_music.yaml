@@ -21,9 +21,7 @@ dataset:
   min_rating: 1.0
 
 credibility:
-  # Amazon Music(밀도 0.075%)에서 14% 공격(filler 3%)의 가짜 쌍 지지도 상한은 0.14*0.03/1.14 ≈ 0.0037이므로
-  # ρ > 0.0037 조건을 만족하는 0.005를 사용해 악성 패턴 오염을 차단합니다.
-  min_support: 0.005
+  min_support: 0.20                 # 최소 지지도 ρ = 0.20 (주의: 희소 데이터셋에서는 패턴 0개 가능)
   max_pattern_len: null             # 논문 Eq. (8): 길이 상한 없이 모든 빈발 패턴 추출
   sigmoid_scale: 10.0
   chunk_size: 2048
@@ -41,8 +39,8 @@ model:
 attack:
   types: ["average", "random", "bandwagon"]
   attack_sizes: [0.01, 0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.14]
-  filler_size: 0.03
-  num_target_items: 10              # 논문: 20개 선택 후 10회 평균
+  filler_size: 0.03                 # 필러 크기 3% 고정
+  num_target_items: 20              # 논문 Section V-B: 랜덤 타겟 아이템 20개
   target_selection: "random"
 
 evaluation:
