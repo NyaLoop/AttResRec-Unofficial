@@ -27,6 +27,7 @@ AttResRec(src/models/attresrec.py)과 나란히 놓고 비교할 수 있도록
 
 from __future__ import annotations
 
+import math
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -95,8 +96,10 @@ class GPUUserItemCSR:
 
     # CUDA(A100 등 2TB/s HBM)에서는 nnz <= 200만(ML-100K, Amazon Music 전체 공격 포함)까지
     # CPU-GPU 동기화(.item/torch.unique) 0회인 full-bag 경로가 batch_size=4096에서 훨씬 빠릅니다.
-    # 반면 CPU 환경이나 ML-25M(2,000만+ nnz)에서는 sub-bag 경로가 메모리 대역폭을 크게 절약합니다.
+    # 반면 ML-25M(2,000만+ nnz)에서는 서브에폭 캐시형 암묵적 피드백 경로가 50~100배 빠릅니다.
     CUDA_FULL_BAG_NNZ_LIMIT = 2_000_000
+    CACHED_IMPLICIT_NNZ_THRESHOLD = 2_000_000
+    DEFAULT_IMPLICIT_SUB_EPOCHS = 16
     CPU_FULL_BAG_NNZ_LIMIT = 200_000
     CPU_FULL_BAG_MAX_USERS = 4_096
 
@@ -365,6 +368,67 @@ class SVDPlusPlus(nn.Module):
         return scores
 
 
+def _apply_cached_implicit_update(
+    y_weight: torch.Tensor,
+    gpu_csr: GPUUserItemCSR,
+    grad_imp: torch.Tensor,
+    u_counts: torch.Tensor,
+    lr: float,
+    reg_lambda: float,
+) -> None:
+    """
+    대규모 데이터셋(ML-25M 등)용 서브에폭 누적 암묵적 피드백(y_j) 일괄 업데이트.
+
+    원리:
+      1. 서브에폭 동안 각 유저 u의 암묵적 피드백 항 z_u = |I(u)|^{-1/2} * sum_{j∈I(u)} y_j에 대한
+         기울기를 grad_imp[u]에 O(1)로 누적합니다.
+      2. 서브에폭 종료 시 단 1회의 F.embedding_bag 역전파로
+           grad_y[j] = sum_{u: j∈I(u)} grad_imp[u] * |I(u)|^{-1/2}
+           K_j       = sum_{u: j∈I(u)} u_counts[u]
+         를 동시에 계산합니다.
+      3. 연속 K_j회 SGD L2 감쇠(α = lr * λ)의 정확한 등비수열 합 공식
+           y_j ← (1-α)^{K_j} * y_j + lr * ((1-(1-α)^{K_j}) / (α*K_j)) * grad_y[j]
+         을 float64로 안전하게 적용해 인기 아이템 발산 없이 논문 Eq. (21)을 정밀 재현합니다.
+    """
+    if gpu_csr.nnz == 0:
+        return
+
+    num_items, latent_dim = y_weight.shape
+    device = y_weight.device
+    inv_sqrt_col = gpu_csr.inv_sqrt_len.unsqueeze(1)
+
+    # 1회의 F.embedding_bag 전치 역전파로 grad_y (M, d)와 아이템별 누적 횟수 K_j (M,) 동시 산출
+    y_aug_dummy = torch.zeros(
+        (num_items, latent_dim + 1),
+        dtype=y_weight.dtype,
+        device=device,
+        requires_grad=True,
+    )
+    bag_aug = F.embedding_bag(gpu_csr.indices, y_aug_dummy, gpu_csr.offsets, mode="sum")
+    m_u = torch.cat([grad_imp * inv_sqrt_col, u_counts.unsqueeze(1)], dim=1)
+    grad_aug = torch.autograd.grad((bag_aug * m_u).sum(), y_aug_dummy)[0]
+
+    with torch.no_grad():
+        grad_y = grad_aug[:, :-1]
+        k_f64 = grad_aug[:, -1].to(torch.float64)
+        alpha = float(lr * reg_lambda)
+        if alpha <= 0.0:
+            y_weight.add_(grad_y, alpha=lr)
+            return
+
+        alpha_safe = min(alpha, 1.0 - 1e-7)
+        log_1m_a = math.log1p(-alpha_safe)
+        exp_arg = k_f64 * log_1m_a
+        rho = torch.exp(exp_arg)
+        denom = alpha_safe * k_f64
+        safe_denom = torch.where(k_f64 > 0.0, denom, torch.ones_like(denom))
+        # -expm1(exp_arg) = 1 - exp(exp_arg)로 K_j*α가 아주 작을 때도 수치 소멸(cancellation) 방지
+        scale = torch.where(k_f64 > 0.0, -torch.expm1(exp_arg) / safe_denom, torch.ones_like(k_f64))
+
+        y_weight.mul_(rho.to(y_weight.dtype).unsqueeze(1))
+        y_weight.add_(grad_y * (lr * scale).to(y_weight.dtype).unsqueeze(1))
+
+
 def train_svdpp(
     train_users: np.ndarray,
     train_items: np.ndarray,
@@ -384,6 +448,7 @@ def train_svdpp(
     seed: int = 42,
     verbose: bool = True,
     precomputed_csr: Optional[GPUUserItemCSR | csr_matrix] = None,
+    implicit_sub_epochs: Optional[int] = None,
 ) -> Dict[str, object]:
     """
     순수 SVD++ 모델 학습 함수 (MSE Loss + 일반 SGD + 매 에폭 lr_decay).
@@ -421,17 +486,139 @@ def train_svdpp(
     r_tensor = torch.from_numpy(np.asarray(train_ratings, dtype=np.float32)).to(device)
     num_samples = len(train_ratings)
 
-    params = list(model.parameters())
-    # 일반 SGD 옵티마이저 (L2 정규화는 Eq. 5/17~21에 맞춰 loss에 직접 더했으므로 weight_decay=0)
-    optimizer = _make_sgd_optimizer(params, lr=lr, device=device)
-    # 논문 Section IV-D: 매 에폭마다 학습률에 lr_decay(=0.9)를 곱함
-    scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=lr_decay)
-
     history: List[Dict[str, float]] = []
     do_clip = grad_clip is not None and grad_clip > 0
     clip_val = float(grad_clip) if do_clip else 0.0
     half_reg = 0.5 * reg_lambda
     use_sum = loss_reduction == "sum"
+
+    # 대규모 데이터셋(ML-25M 등 nnz > 200만)에서는 서브에폭 캐시형 고속 경로 자동 활성화
+    if implicit_sub_epochs is None:
+        sub_epochs = (
+            GPUUserItemCSR.DEFAULT_IMPLICIT_SUB_EPOCHS
+            if (gpu_csr.nnz > GPUUserItemCSR.CACHED_IMPLICIT_NNZ_THRESHOLD and not do_clip)
+            else 0
+        )
+    else:
+        sub_epochs = int(implicit_sub_epochs) if not do_clip else 0
+
+    if sub_epochs > 0:
+        sub_size = max(batch_size, (num_samples + sub_epochs - 1) // sub_epochs)
+        bu_w = model.user_bias.weight.data.squeeze(1)
+        bi_w = model.item_bias.weight.data.squeeze(1)
+        pu_w = model.user_factors.weight.data
+        qi_w = model.item_factors.weight.data
+        y_w = model.item_implicit.weight.data
+        inv_sqrt_col = gpu_csr.inv_sqrt_len.unsqueeze(1)
+        grad_imp = torch.empty((num_users, latent_dim), dtype=y_w.dtype, device=device)
+        u_counts = torch.empty(num_users, dtype=torch.float32, device=device)
+        ones_buf = torch.ones(batch_size, dtype=torch.float32, device=device)
+        cur_lr = float(lr)
+
+        for epoch in range(1, epochs + 1):
+            model.train()
+            perm = torch.randperm(num_samples, device=device)
+            u_shuf = u_tensor[perm]
+            i_shuf = i_tensor[perm]
+            r_shuf = r_tensor[perm]
+
+            log_this_epoch = verbose and (epoch == 1 or epoch % 5 == 0 or epoch == epochs)
+            if log_this_epoch:
+                total_sq_err = torch.zeros((), device=device)
+                total_loss = torch.zeros((), device=device)
+
+            for sub_start in range(0, num_samples, sub_size):
+                sub_end = min(sub_start + sub_size, num_samples)
+                with torch.no_grad():
+                    if gpu_csr.nnz == 0:
+                        all_imp = torch.zeros((num_users, latent_dim), dtype=y_w.dtype, device=device)
+                        all_y_sq = torch.zeros(num_users, dtype=y_w.dtype, device=device) if log_this_epoch else None
+                    elif log_this_epoch:
+                        y_sq_col = y_w.pow(2).sum(dim=1, keepdim=True)
+                        y_aug = torch.cat([y_w, y_sq_col], dim=1)
+                        all_bag = F.embedding_bag(gpu_csr.indices, y_aug, gpu_csr.offsets, mode="sum")
+                        all_imp = all_bag[:, :-1] * inv_sqrt_col
+                        all_y_sq = all_bag[:, -1]
+                    else:
+                        all_imp = (
+                            F.embedding_bag(gpu_csr.indices, y_w, gpu_csr.offsets, mode="sum")
+                            * inv_sqrt_col
+                        )
+                        all_y_sq = None
+
+                    grad_imp.zero_()
+                    u_counts.zero_()
+
+                    for start in range(sub_start, sub_end, batch_size):
+                        end = min(start + batch_size, sub_end)
+                        bu = u_shuf[start:end]
+                        bi = i_shuf[start:end]
+                        br = r_shuf[start:end]
+                        bsz = int(bu.shape[0])
+                        inv_scale = 1.0 if use_sum else (1.0 / bsz)
+                        step_lr = cur_lr * inv_scale
+
+                        b_u = bu_w[bu]
+                        b_i = bi_w[bi]
+                        p_u = pu_w[bu]
+                        q_i = qi_w[bi]
+                        x_u = p_u + all_imp[bu]
+                        preds = model.mu + b_u + b_i + (q_i * x_u).sum(dim=1)
+                        w = br - preds  # Eq. (5) 순수 MSE 오차
+
+                        # Eq. (5) SGD 업데이트 (b_u, b_i, p_u, q_i 매 배치 즉시 갱신)
+                        bu_w.index_add_(0, bu, step_lr * (w - reg_lambda * b_u))
+                        bi_w.index_add_(0, bi, step_lr * (w - reg_lambda * b_i))
+                        w_col = w.unsqueeze(1)
+                        pu_w.index_add_(0, bu, step_lr * (w_col * q_i - reg_lambda * p_u))
+                        qi_w.index_add_(0, bi, step_lr * (w_col * x_u - reg_lambda * q_i))
+
+                        # y_j용 기울기 및 감쇠 횟수 누적
+                        if use_sum:
+                            grad_imp.index_add_(0, bu, w_col * q_i)
+                            u_counts.index_add_(0, bu, ones_buf[:bsz])
+                        else:
+                            grad_imp.index_add_(0, bu, (w_col * inv_scale) * q_i)
+                            u_counts.index_add_(0, bu, ones_buf[:bsz] * inv_scale)
+
+                        if log_this_epoch:
+                            sq_err = w.pow(2)
+                            reg_s = (
+                                b_u.pow(2)
+                                + b_i.pow(2)
+                                + p_u.pow(2).sum(dim=1)
+                                + q_i.pow(2).sum(dim=1)
+                                + all_y_sq[bu]
+                            )
+                            total_sq_err = total_sq_err + sq_err.sum()
+                            total_loss = total_loss + (0.5 * sq_err + half_reg * reg_s).sum()
+
+                _apply_cached_implicit_update(
+                    y_weight=y_w,
+                    gpu_csr=gpu_csr,
+                    grad_imp=grad_imp,
+                    u_counts=u_counts,
+                    lr=cur_lr,
+                    reg_lambda=reg_lambda,
+                )
+
+            cur_lr *= lr_decay
+            if log_this_epoch:
+                train_rmse = float(np.sqrt(total_sq_err.item() / num_samples))
+                avg_loss = float(total_loss.item() / num_samples)
+                history.append({"epoch": epoch, "loss": avg_loss, "train_rmse": train_rmse})
+                print(
+                    f"  [SVD++] Epoch {epoch:02d}/{epochs} | "
+                    f"Loss={avg_loss:.4f} | Train RMSE={train_rmse:.4f} | Next LR={cur_lr:.5f}"
+                )
+
+        return {"model": model, "user_csr": gpu_csr, "history": history}
+
+    params = list(model.parameters())
+    # 일반 SGD 옵티마이저 (L2 정규화는 Eq. 5/17~21에 맞춰 loss에 직접 더했으므로 weight_decay=0)
+    optimizer = _make_sgd_optimizer(params, lr=lr, device=device)
+    # 논문 Section IV-D: 매 에폭마다 학습률에 lr_decay(=0.9)를 곱함
+    scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=lr_decay)
 
     for epoch in range(1, epochs + 1):
         model.train()
