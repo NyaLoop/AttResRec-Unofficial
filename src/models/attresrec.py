@@ -340,13 +340,15 @@ def train_attresrec(
     half_reg = 0.5 * reg_lambda
     use_sum = loss_reduction == "sum"
 
-    # Koren (2008) 유저 그룹 분할 고속 경로 (SVD++와 100% 동일한 공정 구조)
+    # Koren (2008) 유저 그룹 분할 고속 경로 (CUDA nnz <= 200만은 0-sync full_bag, 대규모/CPU는 Koren)
     koren_groups = _resolve_koren_num_groups(
         requested=num_user_groups,
         num_users=num_users,
         num_samples=num_samples,
         batch_size=batch_size,
         do_clip=do_clip,
+        device=device,
+        nnz=gpu_csr.nnz,
     )
     if koren_groups > 0:
         history = _train_koren_user_grouped(

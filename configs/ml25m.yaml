@@ -40,8 +40,8 @@ model:
 attack:
   types: ["average", "random", "bandwagon"]
   attack_sizes: [0.01, 0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.14]
-  filler_size: 0.03                 # 필러 크기 3% 고정
-  num_target_items: 20              # 논문 Section V-B: 랜덤 타겟 아이템 20개
+  filler_size: 0.01                 # f432ff2 기준: ML-25M은 아이템 수가 매우 많으므로 1%
+  num_target_items: 10              # f432ff2 기준: 타겟 아이템 10개 평균
   target_selection: "random"
 
 evaluation:

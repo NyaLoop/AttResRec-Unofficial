@@ -371,17 +371,22 @@ def _resolve_koren_num_groups(
     num_samples: int,
     batch_size: int,
     do_clip: bool,
+    device: torch.device,
+    nnz: int,
 ) -> int:
     """
     Koren (2008) 유저 그룹 고속 알고리즘의 에폭당 분할 그룹 수(G)를 결정합니다.
     - requested == 0 또는 do_clip == True: 기존 배치별 Autograd 경로 사용
-    - requested is None (기본값): 그룹당 약 16개 미니배치가 되도록 자동 산정
-      (예: ML-100K ~20그룹, Amazon Music ~16그룹, ML-25M ~306그룹)
+    - requested is None (기본값):
+      · CUDA + nnz <= 200만 (ML-100K, Amazon Music): 0-sync full_bag 경로가 훨씬 빠르므로 0 반환
+      · CUDA + nnz > 200만 (ML-25M) 또는 CPU: Koren 유저 그룹 고속 경로 자동 활성화 (1× NNZ)
     """
     if do_clip or num_users <= 0 or num_samples <= 0:
         return 0
     if requested is not None:
         return max(0, min(int(requested), num_users))
+    if device.type == "cuda" and nnz <= GPUUserItemCSR.CUDA_FULL_BAG_NNZ_LIMIT:
+        return 0
 
     target_group_ratings = max(batch_size * 16, 4096)
     auto_groups = (num_samples + target_group_ratings - 1) // target_group_ratings
@@ -761,13 +766,15 @@ def train_svdpp(
     half_reg = 0.5 * reg_lambda
     use_sum = loss_reduction == "sum"
 
-    # Koren (2008) 유저 그룹 분할 고속 경로 (SVD++ & AttResRec 공용)
+    # Koren (2008) 유저 그룹 분할 고속 경로 (CUDA nnz <= 200만은 0-sync full_bag, 대규모/CPU는 Koren)
     koren_groups = _resolve_koren_num_groups(
         requested=num_user_groups,
         num_users=num_users,
         num_samples=num_samples,
         batch_size=batch_size,
         do_clip=do_clip,
+        device=device,
+        nnz=gpu_csr.nnz,
     )
     if koren_groups > 0:
         history = _train_koren_user_grouped(

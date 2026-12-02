@@ -20,7 +20,9 @@ dataset:
 
 credibility:
   # Phase 1: 동시 출현 패턴 마이닝(FP-Growth) 및 사용자 신뢰도 계산 설정
-  min_support: 0.20                 # 최소 지지도 ρ = 0.20 (논문 ML-25M 기준 통일)
+  # [중요] ML-100K(Train 80%)에서는 ρ=0.15 이상이면 패턴 수가 급감해 악성 유저 δ_u가 높아집니다.
+  # f432ff2 기준 ρ=0.10을 사용하면 악성 유저와 정상 유저의 신뢰도가 뚜렷하게 분리됩니다.
+  min_support: 0.10                 # 최소 지지도 ρ (f432ff2 기준: 0.10)
   max_pattern_len: null             # 논문 Eq. (8): 길이 상한 없이 모든 빈발 동시 출현 패턴(|P_k|>=2) 추출
   sigmoid_scale: 10.0               # Eq. (12) Shifted Logistic 기울기 s (논문 기본값: 10)
   chunk_size: 1024                  # 희소 행렬 곱으로 C_P(u) 계산 시 배치 크기
@@ -32,7 +34,7 @@ model:
   lr_decay: 0.9                     # 매 에폭마다 학습률 감쇠 비율 (논문: 0.9)
   reg_lambda: 0.015                 # L2 정규화 계수 λ (논문 Section IV-C: 0.015)
   epochs: 25                        # 전체 학습 에폭 수
-  batch_size: 256                   # Per-sample SGD(Eq. 17~21)와 소수점 4자리 일치하면서 GPU 고속 유지
+  batch_size: 512                   # f432ff2 기준 GPU 미니배치 크기
   loss_reduction: "sum"             # 'sum'은 논문의 샘플별(Per-sample) SGD 스케일과 일치
   grad_clip: null                   # 논문 Eq. (17)~(21) 준수: 인위적 그래디언트 클리핑 미사용 (CHL이 자체 상한 5δ_u 제공)
 
@@ -41,7 +43,7 @@ attack:
   types: ["average", "random", "bandwagon"]
   attack_sizes: [0.01, 0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.14]  # 논문: {1%, 2%, 4%, 6%, 8%, 10%, 12%, 14%}
   filler_size: 0.03                       # 필러 크기 3% 고정
-  num_target_items: 20                    # 논문 Section V-B: 랜덤 타겟 아이템 20개
+  num_target_items: 10                    # f432ff2 기준: 타겟 아이템 10개 평균
   target_selection: "random"              # 논문: 무작위 타겟 아이템 선정
 
 evaluation:
