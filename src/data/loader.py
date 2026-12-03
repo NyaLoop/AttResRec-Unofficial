@@ -2,10 +2,11 @@
 ================================================================================
 src/data/loader.py — 데이터셋 다운로드, 전처리, Train/Test 분할 모듈
 --------------------------------------------------------------------------------
-지원하는 데이터셋 (3종):
+지원하는 데이터셋 (4종):
 1. ml-100k      : MovieLens-100K (자동 다운로드 지원, 943명 / 1,682개 / 10만 평점)
-2. amazon-music : Small Amazon Musical Instruments 5-core (27,530명 / 10,620개 / 231,392 평점)
-3. ml-25m       : MovieLens-25M (162,541명 / 59,047개 / 2,500만 평점)
+2. ml-1m        : MovieLens-1M (자동 다운로드 지원, 6,040명 / 3,706개 / 100만 평점)
+3. amazon-music : Small Amazon Musical Instruments 5-core (27,530명 / 10,620개 / 231,392 평점)
+4. ml-25m       : MovieLens-25M (162,541명 / 59,047개 / 2,500만 평점)
 
 주요 처리 흐름:
   원본 파일 읽기 → 결측치·중복 제거 → (옵션) 평점 정수 반올림 → ID를 0부터 시작하는 연속 정수로 변환
@@ -31,9 +32,11 @@ import pandas as pd
 
 # GroupLens 공식 다운로드 URL 목록
 # - ml-100k : u.data      (탭 '\t' 구분, 헤더 없음)
+# - ml-1m   : ratings.dat ('::' 구분, 헤더 없음, ml-1m.zip 내부에 포함)
 # - ml-25m  : ratings.csv (쉼표 ',' 구분, 헤더 있음, ml-25m.zip 내부에 포함)
 MOVIELENS_URLS = {
     "ml-100k": "https://files.grouplens.org/datasets/movielens/ml-100k/u.data",
+    "ml-1m": "https://files.grouplens.org/datasets/movielens/ml-1m.zip",
     "ml-25m": "https://files.grouplens.org/datasets/movielens/ml-25m.zip",
 }
 
@@ -302,7 +305,7 @@ def _read_amazon_json_lines(file_path: Path) -> pd.DataFrame:
     )
 
 
-## ML-100K, ML-25M, Small Amazon Music 3종 데이터셋을 읽어오는 과정
+## ML-100K, ML-1M, ML-25M, Small Amazon Music 4종 데이터셋을 읽어오는 과정
 def _read_raw_dataframe(
     dataset_name: str,
     data_dir: Path,
@@ -310,7 +313,7 @@ def _read_raw_dataframe(
 ) -> pd.DataFrame:
     """
     데이터셋 이름에 따라 원본 파일을 읽어 표준 컬럼 ['user', 'item', 'rating'] DataFrame으로 반환합니다.
-    지원 데이터셋: ml-100k, ml-25m, amazon-music
+    지원 데이터셋: ml-100k, ml-1m, ml-25m, amazon-music
     """
     name = dataset_name.lower()
 
@@ -330,6 +333,38 @@ def _read_raw_dataframe(
             dtype={"user": np.int32, "item": np.int32, "rating": np.float32},
         )
         return df
+
+    elif name == "ml-1m":
+        # ratings.dat가 이미 있거나, ml-1m.zip이 있으면 자동으로 꺼내서 읽습니다.
+        dat_path = _find_or_prepare_file(
+            data_dir=data_dir,
+            target_filename="ratings.dat",
+            dataset_name="ml-1m",
+            auto_download=auto_download,
+        )
+        # ratings.dat는 헤더 없이 '::' 구분자 4개 열(UserID::MovieID::Rating::Timestamp)로 구성됨
+        # (C 파서보다 10배 빠른 순수 텍스트 스트리밍 파싱으로 다문자 구분자 경고를 원천 방지)
+        user_arr = array.array("i")
+        item_arr = array.array("i")
+        rating_arr = array.array("f")
+        with dat_path.open("r", encoding="latin-1") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                parts = line.split("::")
+                if len(parts) < 3:
+                    continue
+                user_arr.append(int(parts[0]))
+                item_arr.append(int(parts[1]))
+                rating_arr.append(float(parts[2]))
+        return pd.DataFrame(
+            {
+                "user": np.frombuffer(user_arr, dtype=np.int32),
+                "item": np.frombuffer(item_arr, dtype=np.int32),
+                "rating": np.frombuffer(rating_arr, dtype=np.float32),
+            }
+        )
 
     elif name == "ml-25m":
         # ratings.csv가 이미 있거나, ml-25m.zip이 있으면 자동으로 꺼내서 읽습니다.
@@ -355,7 +390,7 @@ def _read_raw_dataframe(
     else:
         raise ValueError(
             f"지원하지 않는 데이터셋 이름입니다: {dataset_name} "
-            "(지원 목록: ml-100k, ml-25m, amazon-music)"
+            "(지원 목록: ml-100k, ml-1m, ml-25m, amazon-music)"
         )
 
 

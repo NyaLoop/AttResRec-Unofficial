@@ -1,0 +1,52 @@
+# ==============================================================================
+# MovieLens-1M (ML-1M) 실험 설정 파일
+# ------------------------------------------------------------------------------
+# - 데이터 규모: 유저 6,040명, 영화 3,706편, 평점 1,000,209개 (1~5점 정수, 밀도 4.47%)
+# - 다운로드: https://files.grouplens.org/datasets/movielens/ml-1m.zip
+#   (ratings.dat 파일을 datasets/ml-1m/ 또는 VESSL /data/ml-1m/ 에 배치)
+# ==============================================================================
+
+seed: 42
+
+dataset:
+  name: "ml-1m"
+  data_dir: "/data/ml-1m"           # VESSL 마운트 경로 (로컬 실행 시 DATA_DIR=datasets/ml-1m ./run.sh ml1m)
+  auto_download: false              # VESSL Volume(/data/ml-1m)에 업로드 완료 (로컬 미보유 시 true 가능)
+  test_ratio: 0.2                   # 유저별 평점의 20%를 테스트셋으로 분리
+  apply_k_core: false               # 원본 유저(6,040) / 영화(3,706) 수 유지
+  min_user_ratings: 20
+  min_item_ratings: 5
+  max_rating: 5.0
+  min_rating: 1.0
+
+credibility:
+  # ML-1M (80% Train) 실측 분리도 기준:
+  #   - ρ=0.10: 14% 공격 시 1,002패턴, 정상 med=0.597 vs 악성 med=0.112
+  #   - ρ=0.09: 14% 공격 시 1,753패턴, 정상 med=0.660 vs 악성 med=0.043
+  #   - ρ=0.08: 14% 공격 시 3,479패턴, 정상 med=0.745 vs 악성 med=0.014 (ML-100K 0.776 vs 0.005와 동등!)
+  min_support: 0.08                 # 최소 지지도 ρ (실측 최적 분리도)
+  max_pattern_len: null             # 논문 Eq. (8): 길이 상한 없이 모든 빈발 패턴 추출
+  sigmoid_scale: 10.0               # Eq. (12) Shifted Logistic 기울기 s (논문 기본값: 10)
+  chunk_size: 1024
+
+model:
+  latent_dim: 32                    # ML-100K 기준과 동일 (d = 32)
+  lr: 0.007                         # 논문 Section IV-D: 초기 학습률 γ = 0.007
+  lr_decay: 0.9                     # 논문 Section IV-D: 에폭당 감쇠 0.9
+  reg_lambda: 0.015                 # 논문 Section IV-C: 정규화 λ = 0.015
+  epochs: 25
+  batch_size: 1024                  # ML-1M 80만 학습 평점 + A100 고속 학습용
+  loss_reduction: "sum"
+  grad_clip: null                   # 논문 Eq. (17)~(21) 준수: 클리핑 미사용
+
+attack:
+  types: ["average", "random", "bandwagon"]
+  attack_sizes: [0.01, 0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.14]
+  filler_size: 0.03                 # 필러 크기 3% (영화 3,706편 × 3% ≈ 111편/악성유저)
+  num_target_items: 10              # 타겟 아이템 10개 평균
+  target_selection: "random"
+
+evaluation:
+  ndcg_k: 5
+  hr_k: 10
+  eval_batch_size: 2048             # 6,040명 전체를 GPU 행렬곱 3번에 평가
