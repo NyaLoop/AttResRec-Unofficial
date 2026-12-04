@@ -21,10 +21,10 @@ dataset:
 
 credibility:
   # ML-1M (80% Train) 실측 분리도 기준:
-  #   - ρ=0.10: 14% 공격 시 1,002패턴, 정상 med=0.597 vs 악성 med=0.112
-  #   - ρ=0.09: 14% 공격 시 1,753패턴, 정상 med=0.660 vs 악성 med=0.043
-  #   - ρ=0.08: 14% 공격 시 3,479패턴, 정상 med=0.745 vs 악성 med=0.014 (ML-100K 0.776 vs 0.005와 동등!)
-  min_support: 0.08                 # 최소 지지도 ρ (실측 최적 분리도)
+  #   - ρ=0.10: 14% 공격 시 1,002패턴(maxL=3), 정상 med=0.597 vs 악성 med=0.112 (MovieLens 3종 통일값)
+  #   - ρ=0.09: 14% 공격 시 1,753패턴(maxL=3), 정상 med=0.660 vs 악성 med=0.043
+  #   - ρ=0.08: 14% 공격 시 3,479패턴(maxL=4), 정상 med=0.745 vs 악성 med=0.014
+  min_support: 0.10                 # 최소 지지도 ρ (MovieLens 3종 0.10 통일)
   max_pattern_len: null             # 논문 Eq. (8): 길이 상한 없이 모든 빈발 패턴 추출
   sigmoid_scale: 10.0               # Eq. (12) Shifted Logistic 기울기 s (논문 기본값: 10)
   chunk_size: 1024

@@ -22,7 +22,7 @@ dataset:
   min_rating: 1.0
 
 credibility:
-  min_support: 0.20                 # 논문 Fig. 9(b) 기준: ρ = 0.20 (주의: 80% Train + 공격 환경에서는 패턴 0개 가능)
+  min_support: 0.10                 # 최소 지지도 ρ (MovieLens 3종 0.10 통일; 80% Train + 10% 공격에서 2-itemset 323쌍+ 추출)
   max_pattern_len: null             # 논문 Eq. (8): 길이 상한 없이 모든 빈발 패턴 추출
   sigmoid_scale: 10.0
   chunk_size: 4096

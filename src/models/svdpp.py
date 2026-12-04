@@ -96,9 +96,9 @@ class GPUUserItemCSR:
 
     # CUDA(A100 등 2TB/s HBM)에서는 nnz <= 200만까지 full-bag 경로 지원.
     # 기본 학습 경로는 Koren (2008) 유저 그룹 분할 고속 알고리즘(에폭당 1× NNZ)을 사용합니다.
-    CUDA_FULL_BAG_NNZ_LIMIT = 2_000_000
-    CPU_FULL_BAG_NNZ_LIMIT = 200_000
-    CPU_FULL_BAG_MAX_USERS = 4_096
+    CUDA_FULL_BAG_NNZ_LIMIT = 300_000
+    CPU_FULL_BAG_NNZ_LIMIT  = 200_000
+    CPU_FULL_BAG_MAX_USERS  = 4_096
 
     def __init__(self, user_csr: csr_matrix, device: torch.device) -> None:
         self.num_users = user_csr.shape[0]
