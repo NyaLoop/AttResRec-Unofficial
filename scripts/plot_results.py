@@ -2,8 +2,8 @@
 ================================================================================
 scripts/plot_results.py — 실험 결과 시각화 스크립트 (논문 Fig. 5, 7, 8, 10 스타일)
 --------------------------------------------------------------------------------
-run_compare.py가 생성한 `summary.csv`와 `credibility_distributions.npz`를 읽어
-아래 4장의 그래프를 PNG로 자동 저장합니다:
+run_compare.py가 생성한 `summary.csv`, `detailed_results.json`, `credibility_distributions.npz`를
+읽어 아래 4장의 그래프를 PNG로 자동 저장합니다 (각 그래프 하단에 하이퍼파라미터·소요시간 표기):
   1. ndcg_comparison.png            : 공격 크기별 NDCG@5 추이 (Fig. 5 대응)
   2. prediction_shift_comparison.png: 공격 크기별 Prediction Shift 비교 (Fig. 7 대응)
   3. hr_comparison.png              : 공격 크기별 타겟 아이템 HR@10 비교 (Fig. 8 대응)
@@ -17,8 +17,11 @@ run_compare.py가 생성한 `summary.csv`와 `credibility_distributions.npz`를 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+import textwrap
 from pathlib import Path
+from typing import Optional
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -47,17 +50,168 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _fmt_nullable(val: object) -> str:
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return "null"
+    s = str(val).strip()
+    return "null" if s.lower() in ("none", "null", "nan", "") else s
+
+
+def _fmt_elapsed(elapsed_min: Optional[float]) -> str:
+    if elapsed_min is None or (isinstance(elapsed_min, float) and np.isnan(elapsed_min)):
+        return ""
+    total_m = float(elapsed_min)
+    if total_m >= 60.0:
+        h = int(total_m // 60)
+        rem_m = total_m - h * 60
+        return f"{total_m:.1f} min ({h}h {rem_m:.0f}m)"
+    return f"{total_m:.2f} min"
+
+
+def _build_hyperparam_footer(in_dir: Path, df: pd.DataFrame) -> str:
+    """detailed_results.json 또는 summary.csv에서 하이퍼파라미터·소요시간 2줄 캡션을 생성합니다."""
+    json_path = in_dir / "detailed_results.json"
+    meta: dict = {}
+    if json_path.exists():
+        try:
+            meta = json.loads(json_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+
+    cfg = meta.get("config") or {}
+    d_cfg = cfg.get("dataset") or {}
+    c_cfg = cfg.get("credibility") or {}
+    m_cfg = cfg.get("model") or {}
+    a_cfg = cfg.get("attack") or {}
+    row0 = df.iloc[0].to_dict() if not df.empty else {}
+
+    def _pick(cfg_dict: dict, cfg_key: str, csv_key: Optional[str] = None, default=None):
+        if cfg_key in cfg_dict:
+            return cfg_dict[cfg_key]
+        k = csv_key or cfg_key
+        if k in row0 and not (isinstance(row0[k], float) and np.isnan(row0[k])):
+            return row0[k]
+        return default
+
+    dataset_name = _pick(d_cfg, "name", "dataset", "unknown")
+    seed = _pick(cfg, "seed", "seed", None)
+    test_ratio = _pick(d_cfg, "test_ratio", "test_ratio", None)
+    filler_size = _pick(a_cfg, "filler_size", "filler_size", None)
+    num_targets = _pick(a_cfg, "num_target_items", "num_targets", None)
+
+    min_support = _pick(c_cfg, "min_support", "min_support", None)
+    max_pat_len = _pick(c_cfg, "max_pattern_len", "max_pattern_len", None)
+    sigmoid_scale = _pick(c_cfg, "sigmoid_scale", "sigmoid_scale", None)
+
+    latent_dim = _pick(m_cfg, "latent_dim", "latent_dim", None)
+    lr = _pick(m_cfg, "lr", "lr", None)
+    lr_decay = _pick(m_cfg, "lr_decay", "lr_decay", None)
+    reg_lambda = _pick(m_cfg, "reg_lambda", "reg_lambda", None)
+    epochs = _pick(m_cfg, "epochs", "epochs", None)
+    batch_size = _pick(m_cfg, "batch_size", "batch_size", None)
+    grad_clip = _pick(m_cfg, "grad_clip", "grad_clip", None)
+
+    elapsed_min: Optional[float] = None
+    if "elapsed_minutes" in meta and meta["elapsed_minutes"] is not None:
+        elapsed_min = float(meta["elapsed_minutes"])
+    elif "elapsed_seconds" in meta and meta["elapsed_seconds"] is not None:
+        elapsed_min = float(meta["elapsed_seconds"]) / 60.0
+    elif "total_elapsed_min" in row0 and not (
+        isinstance(row0["total_elapsed_min"], float) and np.isnan(row0["total_elapsed_min"])
+    ):
+        elapsed_min = float(row0["total_elapsed_min"])
+
+    line1_parts = [f"Dataset: {dataset_name}"]
+    elapsed_str = _fmt_elapsed(elapsed_min)
+    if elapsed_str:
+        line1_parts.append(f"Time: {elapsed_str}")
+    if filler_size is not None:
+        line1_parts.append(f"filler={float(filler_size) * 100:.1f}%")
+    if num_targets is not None:
+        line1_parts.append(f"targets={int(num_targets)}")
+    if test_ratio is not None:
+        line1_parts.append(f"test={float(test_ratio):g}")
+    if seed is not None:
+        line1_parts.append(f"seed={int(seed)}")
+
+    line2_parts = []
+    if min_support is not None:
+        line2_parts.append(f"ρ={float(min_support):g}")
+    if "max_pattern_len" in c_cfg or "max_pattern_len" in row0:
+        line2_parts.append(f"max_len={_fmt_nullable(max_pat_len)}")
+    if sigmoid_scale is not None:
+        line2_parts.append(f"s={float(sigmoid_scale):g}")
+    if latent_dim is not None:
+        line2_parts.append(f"d={int(latent_dim)}")
+    if lr is not None:
+        line2_parts.append(f"lr={float(lr):g}")
+    if lr_decay is not None:
+        line2_parts.append(f"decay={float(lr_decay):g}")
+    if reg_lambda is not None:
+        line2_parts.append(f"λ={float(reg_lambda):g}")
+    if epochs is not None:
+        line2_parts.append(f"epochs={int(epochs)}")
+    if batch_size is not None:
+        line2_parts.append(f"bs={int(batch_size)}")
+    if "grad_clip" in m_cfg or "grad_clip" in row0:
+        line2_parts.append(f"clip={_fmt_nullable(grad_clip)}")
+
+    line1 = " | ".join(line1_parts)
+    line2 = ", ".join(line2_parts)
+    return f"{line1}\n{line2}" if line2 else line1
+
+
+def _attach_footer_and_save(fig: plt.Figure, footer: str, save_path: Path) -> None:
+    """그래프 하단에 하이퍼파라미터·소요시간 박스를 깔끔하게 배치하고 저장합니다."""
+    if footer:
+        fig_w = float(fig.get_figwidth())
+        max_chars = max(54, int(fig_w * 11.5))
+        wrapped_lines = []
+        for raw_line in footer.splitlines():
+            wrapped_lines.extend(
+                textwrap.wrap(raw_line, width=max_chars, break_long_words=False, break_on_hyphens=False)
+                or [raw_line]
+            )
+        wrapped_footer = "\n".join(wrapped_lines)
+        n_lines = len(wrapped_lines)
+        bottom_margin = min(0.26, 0.06 + 0.036 * n_lines)
+        fontsize = 8.5 if fig_w >= 8.0 else 7.5
+
+        plt.tight_layout(rect=(0.0, bottom_margin, 1.0, 1.0))
+        fig.text(
+            0.5,
+            0.02,
+            wrapped_footer,
+            ha="center",
+            va="bottom",
+            fontsize=fontsize,
+            color="#2C3E50",
+            bbox={
+                "boxstyle": "round,pad=0.35",
+                "facecolor": "#F8F9FA",
+                "edgecolor": "#D5D8DC",
+                "linewidth": 0.8,
+            },
+        )
+    else:
+        plt.tight_layout()
+    fig.savefig(save_path, dpi=180)
+    plt.close(fig)
+    print(f"[그래프 저장] {save_path}")
+
+
 def _plot_metric_by_attack_size(
     df: pd.DataFrame,
     metric_col: str,
     ylabel: str,
     title_prefix: str,
     save_path: Path,
+    footer: str = "",
 ) -> None:
     """공격 유형(average/random/bandwagon)별로 서브플롯을 나누어 꺾은선 그래프를 그립니다."""
     attack_types = list(df["attack_type"].unique())
     n_cols = len(attack_types)
-    fig, axes = plt.subplots(1, n_cols, figsize=(5.2 * n_cols, 4.2), squeeze=False)
+    fig, axes = plt.subplots(1, n_cols, figsize=(5.2 * n_cols, 4.9), squeeze=False)
 
     for idx, atk in enumerate(attack_types):
         ax = axes[0, idx]
@@ -77,20 +231,21 @@ def _plot_metric_by_attack_size(
         ax.grid(True, linestyle="--", alpha=0.4)
         ax.legend(fontsize=9)
 
-    plt.tight_layout()
-    fig.savefig(save_path, dpi=180)
-    plt.close(fig)
-    print(f"[그래프 저장] {save_path}")
+    _attach_footer_and_save(fig, footer, save_path)
 
 
-def _plot_credibility_boxplot(npz_path: Path, save_path: Path) -> None:
+def _plot_credibility_boxplot(
+    npz_path: Path,
+    save_path: Path,
+    footer: str = "",
+) -> None:
     """정상 유저 vs 악성 유저의 신뢰도 δ_u 분포를 박스플롯(논문 Fig. 10)으로 그립니다."""
     data = np.load(npz_path)
     attack_types = sorted({k.rsplit("_", 1)[0] for k in data.files})
     if not attack_types:
         return
 
-    fig, axes = plt.subplots(1, len(attack_types), figsize=(4.5 * len(attack_types), 4.2), squeeze=False)
+    fig, axes = plt.subplots(1, len(attack_types), figsize=(4.6 * len(attack_types), 4.9), squeeze=False)
     for idx, atk in enumerate(attack_types):
         ax = axes[0, idx]
         genuine = data[f"{atk}_genuine"]
@@ -113,10 +268,7 @@ def _plot_credibility_boxplot(npz_path: Path, save_path: Path) -> None:
         ax.set_ylim(-0.05, 1.05)
         ax.grid(True, axis="y", linestyle="--", alpha=0.4)
 
-    plt.tight_layout()
-    fig.savefig(save_path, dpi=180)
-    plt.close(fig)
-    print(f"[그래프 저장] {save_path}")
+    _attach_footer_and_save(fig, footer, save_path)
 
 
 def main() -> None:
@@ -129,6 +281,7 @@ def main() -> None:
         raise FileNotFoundError(f"summary.csv를 찾을 수 없습니다: {csv_path}")
 
     df = pd.read_csv(csv_path)
+    footer = _build_hyperparam_footer(in_dir, df)
     ndcg_col = next((c for c in df.columns if c.startswith("ndcg@")), None)
     hr_col = next((c for c in df.columns if c.startswith("hr@")), None)
 
@@ -139,6 +292,7 @@ def main() -> None:
             ylabel=ndcg_col.upper(),
             title_prefix=ndcg_col.upper(),
             save_path=out_dir / "ndcg_comparison.png",
+            footer=footer,
         )
     if "ps" in df.columns:
         _plot_metric_by_attack_size(
@@ -147,6 +301,7 @@ def main() -> None:
             ylabel="Prediction Shift (PS)",
             title_prefix="Prediction Shift",
             save_path=out_dir / "prediction_shift_comparison.png",
+            footer=footer,
         )
     if hr_col:
         _plot_metric_by_attack_size(
@@ -155,11 +310,16 @@ def main() -> None:
             ylabel=f"{hr_col.upper()} for poisoned item",
             title_prefix=hr_col.upper(),
             save_path=out_dir / "hr_comparison.png",
+            footer=footer,
         )
 
     npz_path = in_dir / "credibility_distributions.npz"
     if npz_path.exists():
-        _plot_credibility_boxplot(npz_path, out_dir / "credibility_distribution.png")
+        _plot_credibility_boxplot(
+            npz_path,
+            out_dir / "credibility_distribution.png",
+            footer=footer,
+        )
 
 
 if __name__ == "__main__":

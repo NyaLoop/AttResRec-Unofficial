@@ -535,6 +535,7 @@ def main() -> None:
     try:
         for atk_type in attack_types:
             for atk_size in attack_sizes:
+                atk_t0 = time.time()
                 print(
                     f"\n=== [Attack: {atk_type} | Size: {atk_size*100:.1f}% | Filler: {filler_size*100:.1f}%] ==="
                 )
@@ -594,6 +595,8 @@ def main() -> None:
 
                 # 타겟 아이템 평균 집계 및 출력
                 step_idx += 1
+                atk_elapsed_min = round((time.time() - atk_t0) / 60.0, 2)
+                raw_gc = m_cfg.get("grad_clip", None)
                 for m_name in args.models:
                     trials = per_model_trials[m_name]
                     row = {
@@ -606,12 +609,28 @@ def main() -> None:
                         "test_rmse": float(np.mean([r["test_rmse"] for r in trials])),
                         "ps": float(np.mean([r["ps"] for r in trials])),
                         f"hr@{hr_k}": float(np.mean([r[f"hr@{hr_k}"] for r in trials])),
+                        "config_elapsed_min": atk_elapsed_min,
+                        "total_elapsed_min": 0.0,
+                        "seed": seed,
+                        "test_ratio": float(cfg["dataset"]["test_ratio"]),
+                        "min_support": min_support,
+                        "max_pattern_len": "null" if max_pat_len is None else int(max_pat_len),
+                        "sigmoid_scale": sigmoid_scale,
+                        "latent_dim": int(m_cfg["latent_dim"]),
+                        "lr": float(m_cfg["lr"]),
+                        "lr_decay": float(m_cfg["lr_decay"]),
+                        "reg_lambda": float(m_cfg["reg_lambda"]),
+                        "epochs": epochs,
+                        "batch_size": int(m_cfg["batch_size"]),
+                        "loss_reduction": str(m_cfg.get("loss_reduction", "sum")),
+                        "grad_clip": "null" if raw_gc is None else float(raw_gc),
+                        "num_targets": len(target_items),
                     }
                     summary_rows.append(row)
                     print(
                         f"  [{m_name:14s}] NDCG@{ndcg_k}={row[f'ndcg@{ndcg_k}']:.4f} | "
                         f"RMSE={row['test_rmse']:.4f} | PS={row['ps']:.4f} | "
-                        f"HR@{hr_k}={row[f'hr@{hr_k}']:.4f}"
+                        f"HR@{hr_k}={row[f'hr@{hr_k}']:.4f} | {atk_elapsed_min:.2f}min"
                     )
                     log_to_vessl(
                         {
@@ -629,20 +648,38 @@ def main() -> None:
     # ------------------------------------------------------------------
     # Step 3: 결과 저장 (CSV + JSON + 신뢰도 분포 NPZ)
     # ------------------------------------------------------------------
+    elapsed_sec = round(time.time() - t0, 2)
+    elapsed_min = round(elapsed_sec / 60.0, 2)
+    for row in summary_rows:
+        row["total_elapsed_min"] = elapsed_min
+
+    effective_cfg = {
+        **cfg,
+        "model": {**m_cfg, "epochs": epochs},
+        "attack": {
+            **a_cfg,
+            "types": attack_types,
+            "attack_sizes": attack_sizes,
+            "filler_size": filler_size,
+            "num_target_items": len(target_items),
+        },
+    }
+
     csv_path = save_csv(summary_rows, out_dir / "summary.csv")
     json_path = save_json(
         {
-            "config": cfg,
+            "config": effective_cfg,
             "clean_summary": clean_summary,
             "summary_rows": summary_rows,
-            "elapsed_seconds": round(time.time() - t0, 2),
+            "elapsed_seconds": elapsed_sec,
+            "elapsed_minutes": elapsed_min,
         },
         out_dir / "detailed_results.json",
     )
     if cred_distributions_to_save:
         np.savez(out_dir / "credibility_distributions.npz", **cred_distributions_to_save)
 
-    print(f"\n[전체 비교 완료] 총 소요 시간: {time.time() - t0:.1f}초")
+    print(f"\n[전체 비교 완료] 총 소요 시간: {elapsed_sec:.1f}초 ({elapsed_min:.2f}분)")
     print(f"  - CSV 요약표  : {csv_path}")
     print(f"  - JSON 상세   : {json_path}")
     if cred_distributions_to_save:
