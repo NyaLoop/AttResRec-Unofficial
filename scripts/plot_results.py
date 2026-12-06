@@ -17,11 +17,14 @@ run_compare.py가 생성한 `summary.csv`, `detailed_results.json`, `credibility
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
+import re
+import shutil
 import sys
 import textwrap
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -47,6 +50,12 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="AttResRec 실험 결과 그래프 생성")
     parser.add_argument("--input_dir", type=str, required=True, help="summary.csv가 있는 디렉터리")
     parser.add_argument("--output_dir", type=str, default=None, help="PNG 저장 디렉터리")
+    parser.add_argument(
+        "--archive_dir",
+        type=str,
+        default=None,
+        help="스토리지(예: /data/figures)에 날짜·데이터셋별로 PNG만 별도 보관할 루트 디렉터리",
+    )
     return parser.parse_args()
 
 
@@ -271,6 +280,31 @@ def _plot_credibility_boxplot(
     _attach_footer_and_save(fig, footer, save_path)
 
 
+def _archive_figures(
+    saved_paths: List[Path],
+    archive_root: Path,
+    dataset_name: str,
+) -> Optional[Path]:
+    """생성된 Figure PNG 파일들만 스토리지에 <날짜>_<데이터셋>/<날짜>_<데이터셋>_<파일명>.png 형태로 보관합니다."""
+    if not saved_paths:
+        return None
+    kst = datetime.timezone(datetime.timedelta(hours=9))
+    stamp = datetime.datetime.now(kst).strftime("%Y%m%d_%H%M")
+    safe_ds = re.sub(r"[^A-Za-z0-9._-]+", "_", str(dataset_name).strip() or "unknown")
+    run_tag = f"{stamp}_{safe_ds}"
+    dest_dir = archive_root / run_tag
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        for src in saved_paths:
+            dst = dest_dir / f"{run_tag}_{src.name}"
+            shutil.copy2(src, dst)
+            print(f"[스토리지 보관] {dst}")
+        return dest_dir
+    except Exception as exc:
+        print(f"[스토리지 보관 경고] {dest_dir} 저장 실패 ({type(exc).__name__}: {exc})")
+        return None
+
+
 def main() -> None:
     args = parse_args()
     in_dir = Path(args.input_dir)
@@ -284,42 +318,56 @@ def main() -> None:
     footer = _build_hyperparam_footer(in_dir, df)
     ndcg_col = next((c for c in df.columns if c.startswith("ndcg@")), None)
     hr_col = next((c for c in df.columns if c.startswith("hr@")), None)
+    saved_paths: List[Path] = []
 
     if ndcg_col:
+        p = out_dir / "ndcg_comparison.png"
         _plot_metric_by_attack_size(
             df,
             metric_col=ndcg_col,
             ylabel=ndcg_col.upper(),
             title_prefix=ndcg_col.upper(),
-            save_path=out_dir / "ndcg_comparison.png",
+            save_path=p,
             footer=footer,
         )
+        saved_paths.append(p)
     if "ps" in df.columns:
+        p = out_dir / "prediction_shift_comparison.png"
         _plot_metric_by_attack_size(
             df,
             metric_col="ps",
             ylabel="Prediction Shift (PS)",
             title_prefix="Prediction Shift",
-            save_path=out_dir / "prediction_shift_comparison.png",
+            save_path=p,
             footer=footer,
         )
+        saved_paths.append(p)
     if hr_col:
+        p = out_dir / "hr_comparison.png"
         _plot_metric_by_attack_size(
             df,
             metric_col=hr_col,
             ylabel=f"{hr_col.upper()} for poisoned item",
             title_prefix=hr_col.upper(),
-            save_path=out_dir / "hr_comparison.png",
+            save_path=p,
             footer=footer,
         )
+        saved_paths.append(p)
 
     npz_path = in_dir / "credibility_distributions.npz"
     if npz_path.exists():
+        p = out_dir / "credibility_distribution.png"
         _plot_credibility_boxplot(
             npz_path,
-            out_dir / "credibility_distribution.png",
+            p,
             footer=footer,
         )
+        if p.exists():
+            saved_paths.append(p)
+
+    if args.archive_dir and args.archive_dir.lower() != "none":
+        ds_name = str(df["dataset"].iloc[0]) if ("dataset" in df.columns and not df.empty) else in_dir.name
+        _archive_figures(saved_paths, Path(args.archive_dir), ds_name)
 
 
 if __name__ == "__main__":

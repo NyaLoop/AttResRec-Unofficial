@@ -16,7 +16,8 @@
 #   DEVICE=cuda ./run.sh ml100k
 #   DATA_DIR=/data/ml-25m OUT_DIR=/output/ml25m ./run.sh ml25m
 #   NUM_WORKERS=5 ENABLE_MPS=1 ./run.sh ml25m
-#   DISABLE_TRITON_KOREN=1 ./run.sh ml1m   # Triton 커널 수동 비활성화 필요 시
+#   FIG_ARCHIVE_DIR=/data/figures ./run.sh ml1m   # Figure PNG만 날짜·데이터셋별로 스토리지 자동 보관 (VESSL /data 존재 시 기본 활성화, 끄려면 none)
+#   DISABLE_TRITON_KOREN=1 ./run.sh ml1m          # Triton 커널 수동 비활성화 필요 시
 # ==============================================================================
 
 set -euo pipefail
@@ -81,14 +82,27 @@ run_compare_and_plot() {
 
   echo ""
   echo "=== 결과 그래프 생성 중 ==="
+  local archive_args=()
+  local fig_archive_dir="${FIG_ARCHIVE_DIR:-}"
+  if [[ -z "${fig_archive_dir}" && -d "/data" && -w "/data" ]]; then
+    fig_archive_dir="/data/figures"
+  fi
+  if [[ -n "${fig_archive_dir}" && "${fig_archive_dir}" != "none" ]]; then
+    archive_args=(--archive_dir "${fig_archive_dir}")
+  fi
+
   "${PYTHON}" scripts/plot_results.py \
     --input_dir "${out_dir}" \
-    --output_dir "${out_dir}/figures"
+    --output_dir "${out_dir}/figures" \
+    "${archive_args[@]}"
 
   echo ""
   echo "[완료!] 결과 확인 위치:"
   echo "  - 요약표(CSV) : ${out_dir}/summary.csv"
   echo "  - 그래프(PNG) : ${out_dir}/figures/"
+  if [[ -n "${fig_archive_dir}" && "${fig_archive_dir}" != "none" ]]; then
+    echo "  - 스토리지보관: ${fig_archive_dir}/<날짜>_<데이터셋>/"
+  fi
 }
 
 case "${MODE}" in
