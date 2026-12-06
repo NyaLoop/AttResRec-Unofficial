@@ -20,11 +20,14 @@ scripts/run_compare.py — SVD++ vs AttResRec 일괄 비교 벤치마크
 from __future__ import annotations
 
 import argparse
+import datetime
 import os
 import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+KST = datetime.timezone(datetime.timedelta(hours=9))
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -379,6 +382,7 @@ def _worker_run_trial(task: Tuple[str, float, float, int, int, bool]):
 
 def main() -> None:
     t0 = time.time()
+    start_time_str = datetime.datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S KST")
     args = parse_args()
     cfg = load_config(args.config)
     seed = int(cfg.get("seed", 42))
@@ -387,6 +391,7 @@ def main() -> None:
     out_dir = ensure_dir(args.output_dir)
 
     dataset = load_dataset(cfg, data_dir_override=args.data_dir)
+    d_cfg = cfg["dataset"]
     c_cfg = cfg["credibility"]
     m_cfg = cfg["model"]
     a_cfg = cfg["attack"]
@@ -397,11 +402,13 @@ def main() -> None:
     max_pat_len = c_cfg.get("max_pattern_len", None)
     sigmoid_scale = float(c_cfg.get("sigmoid_scale", 10.0))
     chunk_size = int(c_cfg.get("chunk_size", 1024))
+    raw_gc = m_cfg.get("grad_clip", None)
 
     attack_types = args.attack_types if args.attack_types else list(a_cfg["types"])
     attack_sizes = args.attack_sizes if args.attack_sizes else [float(x) for x in a_cfg["attack_sizes"]]
     filler_size = args.filler_size if args.filler_size is not None else float(a_cfg["filler_size"])
     num_targets = args.num_targets if args.num_targets is not None else int(a_cfg["num_target_items"])
+    target_selection = str(a_cfg.get("target_selection", "random"))
 
     ndcg_k = int(e_cfg["ndcg_k"])
     hr_k = int(e_cfg["hr_k"])
@@ -410,7 +417,7 @@ def main() -> None:
     target_items = select_target_items(
         dataset,
         num_targets=num_targets,
-        strategy=a_cfg.get("target_selection", "random"),
+        strategy=target_selection,
         seed=seed,
     )
 
@@ -424,10 +431,77 @@ def main() -> None:
     threads_per_worker = max(1, min(4, cpu_count // max(num_workers, 1)))
     _configure_runtime(device, min(4, cpu_count))
 
+    # 콘솔 출력과 CSV 저장이 100% 일치하도록 전체 하이퍼파라미터를 한곳에 정리
+    all_hyperparams: Dict[str, object] = {
+        "seed": seed,
+        "test_ratio": float(d_cfg["test_ratio"]),
+        "apply_k_core": bool(d_cfg.get("apply_k_core", False)),
+        "min_user_ratings": int(d_cfg.get("min_user_ratings", 0)),
+        "min_item_ratings": int(d_cfg.get("min_item_ratings", 0)),
+        "round_ratings_to_int": bool(d_cfg.get("round_ratings_to_int", False)),
+        "min_rating": float(d_cfg.get("min_rating", dataset.min_rating)),
+        "max_rating": float(d_cfg.get("max_rating", dataset.max_rating)),
+        "min_support": min_support,
+        "max_pattern_len": "null" if max_pat_len is None else int(max_pat_len),
+        "sigmoid_scale": sigmoid_scale,
+        "chunk_size": chunk_size,
+        "latent_dim": int(m_cfg["latent_dim"]),
+        "lr": float(m_cfg["lr"]),
+        "lr_decay": float(m_cfg["lr_decay"]),
+        "reg_lambda": float(m_cfg["reg_lambda"]),
+        "epochs": epochs,
+        "batch_size": int(m_cfg["batch_size"]),
+        "loss_reduction": str(m_cfg.get("loss_reduction", "sum")),
+        "grad_clip": "null" if raw_gc is None else float(raw_gc),
+        "attack_types_all": ",".join(attack_types),
+        "attack_sizes_all": ",".join(f"{x:g}" for x in attack_sizes),
+        "num_targets": len(target_items),
+        "target_selection": target_selection,
+        "ndcg_k": ndcg_k,
+        "hr_k": hr_k,
+        "eval_batch_size": eval_bs,
+    }
+
+    print("=" * 72)
+    print(f"[실험 시작 시각] {start_time_str}")
     print(
         f"[환경] Device={device} | Models={args.models} | "
         f"GPU Workers={num_workers} (threads/worker={threads_per_worker})"
     )
+    print("[전체 하이퍼파라미터]")
+    print(
+        f"  - Dataset     : name={dataset.name} | test_ratio={all_hyperparams['test_ratio']} | "
+        f"apply_k_core={all_hyperparams['apply_k_core']} | "
+        f"min_user_ratings={all_hyperparams['min_user_ratings']} | "
+        f"min_item_ratings={all_hyperparams['min_item_ratings']} | "
+        f"round_ratings_to_int={all_hyperparams['round_ratings_to_int']} | "
+        f"rating=[{all_hyperparams['min_rating']}, {all_hyperparams['max_rating']}] | "
+        f"seed={all_hyperparams['seed']}"
+    )
+    print(
+        f"  - Credibility : min_support={all_hyperparams['min_support']} | "
+        f"max_pattern_len={all_hyperparams['max_pattern_len']} | "
+        f"sigmoid_scale={all_hyperparams['sigmoid_scale']} | "
+        f"chunk_size={all_hyperparams['chunk_size']}"
+    )
+    print(
+        f"  - Model       : latent_dim={all_hyperparams['latent_dim']} | "
+        f"lr={all_hyperparams['lr']} | lr_decay={all_hyperparams['lr_decay']} | "
+        f"reg_lambda={all_hyperparams['reg_lambda']} | epochs={all_hyperparams['epochs']} | "
+        f"batch_size={all_hyperparams['batch_size']} | "
+        f"loss_reduction={all_hyperparams['loss_reduction']} | "
+        f"grad_clip={all_hyperparams['grad_clip']}"
+    )
+    print(
+        f"  - Attack      : types={attack_types} | attack_sizes={attack_sizes} | "
+        f"filler_size={filler_size} | num_targets={all_hyperparams['num_targets']} | "
+        f"target_selection={all_hyperparams['target_selection']}"
+    )
+    print(
+        f"  - Evaluation  : ndcg_k={all_hyperparams['ndcg_k']} | "
+        f"hr_k={all_hyperparams['hr_k']} | eval_batch_size={all_hyperparams['eval_batch_size']}"
+    )
+    print("=" * 72)
     print(dataset.summary())
     print(f"[타겟 아이템] {len(target_items)}개: {target_items}")
 
@@ -596,7 +670,6 @@ def main() -> None:
                 # 타겟 아이템 평균 집계 및 출력
                 step_idx += 1
                 atk_elapsed_min = round((time.time() - atk_t0) / 60.0, 2)
-                raw_gc = m_cfg.get("grad_clip", None)
                 for m_name in args.models:
                     trials = per_model_trials[m_name]
                     row = {
@@ -609,22 +682,11 @@ def main() -> None:
                         "test_rmse": float(np.mean([r["test_rmse"] for r in trials])),
                         "ps": float(np.mean([r["ps"] for r in trials])),
                         f"hr@{hr_k}": float(np.mean([r[f"hr@{hr_k}"] for r in trials])),
+                        "start_time": start_time_str,
+                        "end_time": "",
                         "config_elapsed_min": atk_elapsed_min,
                         "total_elapsed_min": 0.0,
-                        "seed": seed,
-                        "test_ratio": float(cfg["dataset"]["test_ratio"]),
-                        "min_support": min_support,
-                        "max_pattern_len": "null" if max_pat_len is None else int(max_pat_len),
-                        "sigmoid_scale": sigmoid_scale,
-                        "latent_dim": int(m_cfg["latent_dim"]),
-                        "lr": float(m_cfg["lr"]),
-                        "lr_decay": float(m_cfg["lr_decay"]),
-                        "reg_lambda": float(m_cfg["reg_lambda"]),
-                        "epochs": epochs,
-                        "batch_size": int(m_cfg["batch_size"]),
-                        "loss_reduction": str(m_cfg.get("loss_reduction", "sum")),
-                        "grad_clip": "null" if raw_gc is None else float(raw_gc),
-                        "num_targets": len(target_items),
+                        **all_hyperparams,
                     }
                     summary_rows.append(row)
                     print(
@@ -648,9 +710,11 @@ def main() -> None:
     # ------------------------------------------------------------------
     # Step 3: 결과 저장 (CSV + JSON + 신뢰도 분포 NPZ)
     # ------------------------------------------------------------------
+    end_time_str = datetime.datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S KST")
     elapsed_sec = round(time.time() - t0, 2)
     elapsed_min = round(elapsed_sec / 60.0, 2)
     for row in summary_rows:
+        row["end_time"] = end_time_str
         row["total_elapsed_min"] = elapsed_min
 
     effective_cfg = {
@@ -668,7 +732,10 @@ def main() -> None:
     csv_path = save_csv(summary_rows, out_dir / "summary.csv")
     json_path = save_json(
         {
+            "start_time": start_time_str,
+            "end_time": end_time_str,
             "config": effective_cfg,
+            "hyperparameters": all_hyperparams,
             "clean_summary": clean_summary,
             "summary_rows": summary_rows,
             "elapsed_seconds": elapsed_sec,
@@ -679,11 +746,16 @@ def main() -> None:
     if cred_distributions_to_save:
         np.savez(out_dir / "credibility_distributions.npz", **cred_distributions_to_save)
 
-    print(f"\n[전체 비교 완료] 총 소요 시간: {elapsed_sec:.1f}초 ({elapsed_min:.2f}분)")
+    print("\n" + "=" * 72)
+    print("[전체 비교 완료]")
+    print(f"  - 시작 시각   : {start_time_str}")
+    print(f"  - 종료 시각   : {end_time_str}")
+    print(f"  - 총 소요 시간: {elapsed_sec:.1f}초 ({elapsed_min:.2f}분)")
     print(f"  - CSV 요약표  : {csv_path}")
     print(f"  - JSON 상세   : {json_path}")
     if cred_distributions_to_save:
         print(f"  - 신뢰도 분포 : {out_dir / 'credibility_distributions.npz'}")
+    print("=" * 72)
 
 
 if __name__ == "__main__":
