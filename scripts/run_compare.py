@@ -43,6 +43,7 @@ from src.evaluation.metrics import (
 )
 from src.models.attresrec import train_attresrec
 from src.models.svdpp import GPUUserItemCSR, build_user_item_csr, train_svdpp
+from src.models.triton_koren import warmup_triton_koren_kernels
 from src.utils.io import (
     ensure_dir,
     load_config,
@@ -96,6 +97,18 @@ def _configure_runtime(device: torch.device, num_threads: int) -> None:
             torch.set_float32_matmul_precision("high")
 
 
+def _get_system_ram_gb() -> float:
+    """리눅스/유닉스 시스템 전체 RAM 용량(GB)을 안전하게 조회합니다."""
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and page_size > 0:
+            return (pages * page_size) / (1024.0**3)
+    except (ValueError, OSError, AttributeError):
+        pass
+    return 64.0
+
+
 def _resolve_num_workers(
     requested: int,
     device: torch.device,
@@ -110,18 +123,32 @@ def _resolve_num_workers(
         vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024.0**3)
     except Exception:
         return 1
+
+    cpu_count = os.cpu_count() or 4
+    ram_gb = _get_system_ram_gb()
+
     if num_train_ratings <= 2_000_000:
-        # ML-100K / Small Amazon Music: 모델당 VRAM 소모가 작아 A100 80GB에서 5개 동시 실행 시
-        # 10개 타겟을 5+5 정확히 2웨이브로 처리하며 GPU 사용률을 크게 끌어올립니다.
-        if vram_gb >= 32:
-            return min(num_targets, 5)
-        if vram_gb >= 16:
-            return min(num_targets, 3)
+        # ML-100K / Amazon Music / ML-1M: 워커당 VRAM ~1GB, RAM ~1.5GB 소모
+        # A100 80GB(11 vCPU, 128GB RAM) + MPS 환경에서 최대 10개 타겟을 1웨이브에 동시 처리!
+        ram_cap = max(1, int((ram_gb * 0.70) // 2.0))
+        if vram_gb >= 40:
+            return min(num_targets, 10, max(5, cpu_count - 1), ram_cap)
+        if vram_gb >= 20:
+            return min(num_targets, 5, max(2, cpu_count - 1), ram_cap)
+        if vram_gb >= 12:
+            return min(num_targets, 3, ram_cap)
         if vram_gb >= 8:
-            return min(num_targets, 2)
+            return min(num_targets, 2, ram_cap)
         return 1
-    # ML-25M 등 대용량 데이터셋은 RAM/VRAM 여유를 보수적으로 유지
-    return min(num_targets, 2) if vram_gb >= 40 else 1
+
+    # ML-25M 등 대용량 데이터셋: 워커당 VRAM ~4.5~6GB, RAM ~6~8GB 소모
+    # A100 80GB(128GB RAM, 11 vCPU) 기준 5워커(10개 타겟 2웨이브, VRAM ~23GB / RAM ~40GB)로 안전 가속
+    if vram_gb < 20:
+        return 1
+    ram_cap = max(1, int((ram_gb * 0.72 - 6.0) // 8.0))
+    vram_cap = max(1, int((vram_gb * 0.75) // 6.0))
+    cpu_cap = max(1, min(5, cpu_count // 2))
+    return min(num_targets, 5, ram_cap, vram_cap, cpu_cap)
 
 
 def _train_by_spec(
@@ -482,8 +509,9 @@ def main() -> None:
 
     pool = None
     if num_workers > 1:
-        # Step 1에서 메인 프로세스가 점유한 GPU 캐시를 정리한 뒤 병렬 워커 풀을 1회만 생성
+        # 멀티워커 풀 생성 전에 메인 프로세스에서 Triton 커널 JIT 컴파일·자가검증을 1회 선행
         if device.type == "cuda":
+            warmup_triton_koren_kernels(device, int(m_cfg["latent_dim"]), verbose=True)
             torch.cuda.empty_cache()
         mp_ctx = torch.multiprocessing.get_context("spawn")
         pool = mp_ctx.Pool(

@@ -15,6 +15,8 @@
 # 옵션 환경변수 (필요할 때만 앞에 붙여서 덮어쓰기):
 #   DEVICE=cuda ./run.sh ml100k
 #   DATA_DIR=/data/ml-25m OUT_DIR=/output/ml25m ./run.sh ml25m
+#   NUM_WORKERS=5 ENABLE_MPS=1 ./run.sh ml25m
+#   DISABLE_TRITON_KOREN=1 ./run.sh ml1m   # Triton 커널 수동 비활성화 필요 시
 # ==============================================================================
 
 set -euo pipefail
@@ -32,16 +34,37 @@ fi
 DEVICE="${DEVICE:-auto}"
 MODE="${1:-help}"
 
-# 데이터 경로 옵션 조립 도우미
+# 데이터 경로 / 워커 수 옵션 조립 도우미
 DATA_ARGS=()
 if [[ -n "${DATA_DIR:-}" ]]; then
   DATA_ARGS=(--data_dir "${DATA_DIR}")
 fi
 
+WORKER_ARGS=()
+if [[ -n "${NUM_WORKERS:-}" ]]; then
+  WORKER_ARGS=(--num_workers "${NUM_WORKERS}")
+fi
+
+# NVIDIA MPS 자동 활성화: 멀티워커가 A100 SM을 시분할이 아닌 동시(공간 분할) 실행하도록 가속
+# (컨테이너 권한 부족 등으로 실패하면 에러 없이 일반 CUDA 모드로 안전 폴백)
+maybe_enable_mps() {
+  if [[ "${ENABLE_MPS:-1}" == "1" && "${DEVICE}" != "cpu" ]] && command -v nvidia-cuda-mps-control >/dev/null 2>&1; then
+    if pgrep -x nvidia-cuda-mps-control >/dev/null 2>&1; then
+      echo "[GPU] NVIDIA MPS 이미 활성화됨 (멀티워커 동시 실행)"
+    elif nvidia-cuda-mps-control -d >/dev/null 2>&1; then
+      echo "[GPU] NVIDIA MPS 활성화 완료 (멀티워커 A100 SM 동시 실행)"
+    else
+      echo "[GPU] NVIDIA MPS 권한 없음 — 일반 CUDA 멀티워커 모드로 실행합니다."
+    fi
+  fi
+}
+
 run_compare_and_plot() {
   local config="$1"
   local out_dir="$2"
   shift 2
+
+  maybe_enable_mps
 
   echo "============================================================"
   echo "[실행] Python=${PYTHON} | Config=${config} | Device=${DEVICE}"
@@ -53,6 +76,7 @@ run_compare_and_plot() {
     --output_dir "${out_dir}" \
     --device "${DEVICE}" \
     "${DATA_ARGS[@]}" \
+    "${WORKER_ARGS[@]}" \
     "$@"
 
   echo ""

@@ -36,6 +36,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 from scipy.sparse import csr_matrix
 
+from src.models.triton_koren import (
+    TritonKorenScratch,
+    is_triton_koren_usable,
+    triton_koren_minibatch_step,
+)
+
 
 def build_user_item_csr(user_items: List[np.ndarray], num_items: int) -> csr_matrix:
     """
@@ -94,7 +100,7 @@ class GPUUserItemCSR:
     학습 루프 안에서 CPU↔GPU 통신을 완전히 제거합니다!
     """
 
-    # CUDA(A100 등 2TB/s HBM)에서는 nnz <= 200만까지 full-bag 경로 지원.
+    # CUDA(A100 등 2TB/s HBM)에서는 nnz <= 30만까지 full-bag 경로 지원.
     # 기본 학습 경로는 Koren (2008) 유저 그룹 분할 고속 알고리즘(에폭당 1× NNZ)을 사용합니다.
     CUDA_FULL_BAG_NNZ_LIMIT = 300_000
     CPU_FULL_BAG_NNZ_LIMIT  = 200_000
@@ -378,8 +384,8 @@ def _resolve_koren_num_groups(
     Koren (2008) 유저 그룹 고속 알고리즘의 에폭당 분할 그룹 수(G)를 결정합니다.
     - requested == 0 또는 do_clip == True: 기존 배치별 Autograd 경로 사용
     - requested is None (기본값):
-      · CUDA + nnz <= 200만 (ML-100K, Amazon Music): 0-sync full_bag 경로가 훨씬 빠르므로 0 반환
-      · CUDA + nnz > 200만 (ML-25M) 또는 CPU: Koren 유저 그룹 고속 경로 자동 활성화 (1× NNZ)
+      · CUDA + nnz <= 30만 (ML-100K, Amazon 소규모): 0-sync full_bag 경로가 빠르므로 0 반환
+      · CUDA + nnz > 30만 (ML-1M, ML-25M, Amazon 대형 공격) 또는 CPU: Koren 유저 그룹 고속 경로 자동 활성화 (1× NNZ)
     """
     if do_clip or num_users <= 0 or num_samples <= 0:
         return 0
@@ -554,9 +560,19 @@ def _train_koren_user_grouped(
     cred_t = model.user_credibility if is_attresrec else None
 
     half_reg = 0.5 * reg_lambda
+    mu_val = float(model.mu.item())
     group_users_size = max(1, (num_users + num_groups - 1) // num_groups)
     ones_buf = torch.ones(batch_size, dtype=torch.float32, device=device)
-    i_batch_cnt = torch.empty(num_items, dtype=torch.float32, device=device)
+    i_batch_cnt = torch.zeros(num_items, dtype=torch.float32, device=device)
+    use_triton = (
+        is_triton_koren_usable(device=device, latent_dim=latent_dim, verbose=verbose)
+        and bu_w.dtype == torch.float32
+        and pu_w.dtype == torch.float32
+        and qi_w.dtype == torch.float32
+        and pu_w.is_contiguous()
+        and qi_w.is_contiguous()
+    )
+    triton_scratch = TritonKorenScratch(batch_size, latent_dim, device) if use_triton else None
     cur_lr = float(lr)
     history: List[Dict[str, float]] = []
 
@@ -564,9 +580,8 @@ def _train_koren_user_grouped(
         model.train()
         user_perm = torch.randperm(num_users, device=device)
         log_this_epoch = verbose and (epoch == 1 or epoch % 5 == 0 or epoch == epochs)
-        if log_this_epoch:
-            total_sq_err = torch.zeros((), device=device)
-            total_loss = torch.zeros((), device=device)
+        total_sq_err = torch.zeros((), dtype=torch.float32, device=device) if log_this_epoch else None
+        total_loss = torch.zeros((), dtype=torch.float32, device=device) if log_this_epoch else None
 
         for g_start in range(0, num_users, group_users_size):
             g_users = user_perm[g_start : g_start + group_users_size]
@@ -606,7 +621,7 @@ def _train_koren_user_grouped(
                     if use_sum
                     else torch.zeros(num_g, dtype=torch.float32, device=device)
                 )
-                u_batch_cnt = torch.empty(num_g, dtype=torch.float32, device=device)
+                u_batch_cnt = torch.zeros(num_g, dtype=torch.float32, device=device)
 
                 for start in range(0, total_r, batch_size):
                     end = min(start + batch_size, total_r)
@@ -617,6 +632,38 @@ def _train_koren_user_grouped(
                     bsz = int(bu.shape[0])
                     inv_scale = 1.0 if use_sum else (1.0 / bsz)
                     step_lr = cur_lr * inv_scale
+
+                    if use_triton and triton_scratch is not None:
+                        triton_koren_minibatch_step(
+                            bu=bu,
+                            bi=bi,
+                            br=br,
+                            blu=blu,
+                            bu_w=bu_w,
+                            bi_w=bi_w,
+                            pu_w=pu_w,
+                            qi_w=qi_w,
+                            group_imp=group_imp,
+                            grad_imp_g=grad_imp_g,
+                            group_counts=group_counts,
+                            u_batch_cnt=u_batch_cnt,
+                            i_batch_cnt=i_batch_cnt,
+                            scratch=triton_scratch,
+                            mu=mu_val,
+                            step_lr=step_lr,
+                            reg_lambda=reg_lambda,
+                            half_reg=half_reg,
+                            inv_scale=inv_scale,
+                            use_sum=use_sum,
+                            is_attresrec=is_attresrec,
+                            max_rating=max_rating,
+                            cred_t=cred_t,
+                            log_this_epoch=log_this_epoch,
+                            group_y_sq=group_y_sq,
+                            total_sq_err=total_sq_err,
+                            total_loss=total_loss,
+                        )
+                        continue
 
                     b_u = bu_w[bu]
                     b_i = bi_w[bi]
@@ -766,7 +813,7 @@ def train_svdpp(
     half_reg = 0.5 * reg_lambda
     use_sum = loss_reduction == "sum"
 
-    # Koren (2008) 유저 그룹 분할 고속 경로 (CUDA nnz <= 200만은 0-sync full_bag, 대규모/CPU는 Koren)
+    # Koren (2008) 유저 그룹 분할 고속 경로 (CUDA nnz <= 30만은 0-sync full_bag, 중·대규모/CPU는 Koren)
     koren_groups = _resolve_koren_num_groups(
         requested=num_user_groups,
         num_users=num_users,
