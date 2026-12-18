@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import json
 import os
 import sys
 import time
@@ -56,6 +57,7 @@ from src.utils.io import (
     save_json,
     set_seed,
 )
+from src.utils.tracking import EpochMonitorCallback, WandbTracker
 
 # 비교할 모델 사양 정의 (SVD++ vs AttResRec)
 MODEL_SPECS = {
@@ -87,6 +89,26 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=0,
         help="병렬 타겟 워커 수 (0=자동: A100 등 고용량 GPU에서 최대 5개 병렬 실행, CPU는 1)",
+    )
+    parser.add_argument("--wandb", action="store_true", help="Weights & Biases 실시간 모니터링 활성화")
+    parser.add_argument("--wandb_project", type=str, default="attresrec", help="W&B 프로젝트명")
+    parser.add_argument("--wandb_run_name", type=str, default=None, help="W&B 실행(Run) 이름")
+    parser.add_argument(
+        "--save_every",
+        type=int,
+        default=5,
+        help="Clean 모델 체크포인트(epoch_XXX.pt) 저장 주기 (0=best/last만 저장)",
+    )
+    parser.add_argument("--no_checkpoints", action="store_true", help="모델 체크포인트(.pt) 저장 비활성화")
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="output_dir의 기존 Clean 체크포인트(last.pt) 및 완료된 공격 조합 결과를 이어서 실행",
+    )
+    parser.add_argument(
+        "--train_only",
+        action="store_true",
+        help="공격 비교(Step 2)를 생략하고 Clean 모델 학습·W&B 모니터링·체크포인트 저장만 수행",
     )
     return parser.parse_args()
 
@@ -170,6 +192,8 @@ def _train_by_spec(
     seed: int,
     verbose: bool = False,
     precomputed_csr: Optional[GPUUserItemCSR] = None,
+    epoch_callback=None,
+    resume_from: Optional[str | Path] = None,
 ):
     """모델 이름에 따라 svdpp.py 또는 attresrec.py의 학습 함수를 호출합니다."""
     spec = MODEL_SPECS[model_name]
@@ -195,6 +219,8 @@ def _train_by_spec(
             seed=seed,
             verbose=verbose,
             precomputed_csr=precomputed_csr,
+            epoch_callback=epoch_callback,
+            resume_from=resume_from,
         )
     else:
         return train_attresrec(
@@ -218,6 +244,8 @@ def _train_by_spec(
             seed=seed,
             verbose=verbose,
             precomputed_csr=precomputed_csr,
+            epoch_callback=epoch_callback,
+            resume_from=resume_from,
         )
 
 
@@ -505,257 +533,432 @@ def main() -> None:
     print(dataset.summary())
     print(f"[타겟 아이템] {len(target_items)}개: {target_items}")
 
-    # ------------------------------------------------------------------
-    # Step 1: 공격 전(Clean) 기준 모델 학습 (모델별 1회만 수행 후 캐싱!)
-    # ------------------------------------------------------------------
-    print("\n=== [Step 1] 공격 전(Clean) 기준 모델 학습 ===")
-    clean_cred = estimate_user_credibility(
-        user_items=dataset.user_train_items,
-        num_items=dataset.num_items,
-        min_support=min_support,
-        max_pattern_len=max_pat_len,
-        sigmoid_scale=sigmoid_scale,
-        chunk_size=chunk_size,
-        verbose=True,
+    run_name = args.wandb_run_name or (
+        f"train-{dataset.name}-ep{epochs}" if args.train_only else f"compare-{dataset.name}-ep{epochs}"
     )
+    tracker = WandbTracker(
+        enabled=args.wandb,
+        project=args.wandb_project,
+        run_name=run_name,
+        config={"script": "run_compare", "train_only": args.train_only, "models": list(args.models), **all_hyperparams},
+        tags=[dataset.name, "train" if args.train_only else "compare", *args.models],
+        dir_path=out_dir,
+    )
+    eval_every = 1 if dataset.num_users <= 10_000 else 5
+    print_every = 1 if args.train_only else 5
 
-    clean_csr = build_user_item_csr(dataset.user_train_items, num_items=dataset.num_items)
-    clean_gpu_csr = GPUUserItemCSR(clean_csr, device)
-    all_genuine_gpu = torch.arange(dataset.num_users, dtype=torch.long, device=device)
-
-    # clean_before_preds[model_name][target_item] = np.ndarray (eval_users에 대한 공격 전 예측 평점)
-    clean_before_preds: Dict[str, Dict[int, np.ndarray]] = {}
-    clean_summary: Dict[str, Dict[str, float]] = {}
-
-    for m_name in args.models:
-        res = _train_by_spec(
-            model_name=m_name,
-            train_users=dataset.train_users,
-            train_items=dataset.train_items,
-            train_ratings=dataset.train_ratings,
-            user_train_items=dataset.user_train_items,
-            user_credibility=clean_cred.credibility,
-            num_users=dataset.num_users,
+    try:
+        # ------------------------------------------------------------------
+        # Step 1: 공격 전(Clean) 기준 모델 학습 (모델별 1회만 수행 후 캐싱!)
+        # ------------------------------------------------------------------
+        print("\n=== [Step 1] 공격 전(Clean) 기준 모델 학습 ===")
+        clean_cred = estimate_user_credibility(
+            user_items=dataset.user_train_items,
             num_items=dataset.num_items,
-            max_rating=dataset.max_rating,
-            m_cfg=m_cfg,
-            epochs=epochs,
-            device=device,
-            seed=seed,
+            min_support=min_support,
+            max_pattern_len=max_pat_len,
+            sigmoid_scale=sigmoid_scale,
+            chunk_size=chunk_size,
             verbose=True,
-            precomputed_csr=clean_gpu_csr,
-        )
-        c_model, c_csr = res["model"], res["user_csr"]
-        c_x_all = c_model.build_user_effective_vectors(all_genuine_gpu, c_csr, device)
-        c_metrics = evaluate_ranking_metrics(
-            c_model,
-            c_csr,
-            dataset,
-            device,
-            ndcg_k=ndcg_k,
-            hr_k=hr_k,
-            eval_batch_size=eval_bs,
-            x_all=c_x_all,
-        )
-        clean_summary[m_name] = c_metrics
-        print(
-            f"  [Clean {m_name:14s}] NDCG@{ndcg_k}={c_metrics[f'ndcg@{ndcg_k}']:.4f} | "
-            f"RMSE={c_metrics['test_rmse']:.4f}"
         )
 
-        # 모든 타겟 아이템에 대한 공격 전 예측 평점을 미리 계산해 저장 (c_x_all 1회 재사용!)
-        clean_before_preds[m_name] = {}
-        for t_item in target_items:
-            eval_users = get_eval_users_for_target(dataset, t_item)
-            eval_users_gpu = torch.from_numpy(eval_users).to(device)
-            clean_before_preds[m_name][t_item] = c_model.predict_item_for_users(
-                eval_users_gpu, t_item, c_csr, device, x_u=c_x_all[eval_users_gpu]
+        clean_csr = build_user_item_csr(dataset.user_train_items, num_items=dataset.num_items)
+        clean_gpu_csr = GPUUserItemCSR(clean_csr, device)
+        all_genuine_gpu = torch.arange(dataset.num_users, dtype=torch.long, device=device)
+
+        # clean_before_preds[model_name][target_item] = np.ndarray (eval_users에 대한 공격 전 예측 평점)
+        clean_before_preds: Dict[str, Dict[int, np.ndarray]] = {}
+        clean_summary: Dict[str, Dict[str, float]] = {}
+        clean_history: Dict[str, List[Dict[str, Any]]] = {}
+        clean_best_epochs: Dict[str, Dict[str, Any]] = {}
+
+        for m_name in args.models:
+            ckpt_dir = None if args.no_checkpoints else (out_dir / "checkpoints" / m_name)
+            resume_ckpt_path = None
+            if args.resume:
+                candidate = out_dir / "checkpoints" / m_name / "last.pt"
+                if candidate.exists():
+                    resume_ckpt_path = candidate
+
+            clean_cb = EpochMonitorCallback(
+                tag=m_name,
+                total_epochs=epochs,
+                device=device,
+                eval_dataset=dataset,
+                ndcg_k=ndcg_k,
+                hr_k=hr_k,
+                eval_batch_size=eval_bs,
+                eval_every=eval_every,
+                tracker=tracker,
+                wandb_prefix=f"clean/{m_name}",
+                checkpoint_dir=ckpt_dir,
+                save_every=args.save_every,
+                verbose=True,
+                print_every=print_every,
+                extra_meta={"model": m_name, "dataset": dataset.name, "seed": seed},
+            )
+            res = _train_by_spec(
+                model_name=m_name,
+                train_users=dataset.train_users,
+                train_items=dataset.train_items,
+                train_ratings=dataset.train_ratings,
+                user_train_items=dataset.user_train_items,
+                user_credibility=clean_cred.credibility,
+                num_users=dataset.num_users,
+                num_items=dataset.num_items,
+                max_rating=dataset.max_rating,
+                m_cfg=m_cfg,
+                epochs=epochs,
+                device=device,
+                seed=seed,
+                verbose=True,
+                precomputed_csr=clean_gpu_csr,
+                epoch_callback=clean_cb,
+                resume_from=resume_ckpt_path,
+            )
+            clean_cb.summarize_to_tracker()
+            clean_history[m_name] = list(res["history"])
+            clean_best_epochs[m_name] = {
+                "best_rmse_epoch": clean_cb.best_rmse_epoch,
+                "best_rmse": clean_cb.best_rmse if clean_cb.best_rmse_epoch > 0 else None,
+                f"best_ndcg@{ndcg_k}_epoch": clean_cb.best_ndcg_epoch,
+                f"best_ndcg@{ndcg_k}": clean_cb.best_ndcg if clean_cb.best_ndcg_epoch > 0 else None,
+            }
+            c_model, c_csr = res["model"], res["user_csr"]
+            c_x_all = c_model.build_user_effective_vectors(all_genuine_gpu, c_csr, device)
+            c_metrics = evaluate_ranking_metrics(
+                c_model,
+                c_csr,
+                dataset,
+                device,
+                ndcg_k=ndcg_k,
+                hr_k=hr_k,
+                eval_batch_size=eval_bs,
+                x_all=c_x_all,
+            )
+            clean_summary[m_name] = c_metrics
+            print(
+                f"  [Clean {m_name:14s}] NDCG@{ndcg_k}={c_metrics[f'ndcg@{ndcg_k}']:.4f} | "
+                f"RMSE={c_metrics['test_rmse']:.4f}"
+            )
+            if ckpt_dir is not None:
+                print(f"  [체크포인트 저장] {ckpt_dir}")
+
+            if not args.train_only:
+                # 모든 타겟 아이템에 대한 공격 전 예측 평점을 미리 계산해 저장 (c_x_all 1회 재사용!)
+                clean_before_preds[m_name] = {}
+                for t_item in target_items:
+                    eval_users = get_eval_users_for_target(dataset, t_item)
+                    eval_users_gpu = torch.from_numpy(eval_users).to(device)
+                    clean_before_preds[m_name][t_item] = c_model.predict_item_for_users(
+                        eval_users_gpu, t_item, c_csr, device, x_u=c_x_all[eval_users_gpu]
+                    )
+
+        if args.train_only:
+            end_time_str = datetime.datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S KST")
+            elapsed_sec = round(time.time() - t0, 2)
+            elapsed_min = round(elapsed_sec / 60.0, 2)
+            train_json = save_json(
+                {
+                    "mode": "train_only",
+                    "start_time": start_time_str,
+                    "end_time": end_time_str,
+                    "dataset": dataset.name,
+                    "epochs": epochs,
+                    "models": list(args.models),
+                    "hyperparameters": all_hyperparams,
+                    "clean_summary": clean_summary,
+                    "clean_best_epochs": clean_best_epochs,
+                    "clean_history": clean_history,
+                    "elapsed_seconds": elapsed_sec,
+                    "elapsed_minutes": elapsed_min,
+                },
+                out_dir / "train_results.json",
+            )
+            print("\n" + "=" * 72)
+            print("[학습 전용(train) 완료]")
+            print(f"  - 총 소요 시간: {elapsed_sec:.1f}초 ({elapsed_min:.2f}분)")
+            for m_name in args.models:
+                b = clean_best_epochs[m_name]
+                print(
+                    f"  - [{m_name:9s}] Best RMSE: Epoch {b['best_rmse_epoch']} "
+                    f"({b['best_rmse']:.4f}) | Best NDCG@{ndcg_k}: Epoch {b[f'best_ndcg@{ndcg_k}_epoch']} "
+                    f"({b[f'best_ndcg@{ndcg_k}']:.4f})"
+                    if b["best_rmse"] is not None and b[f"best_ndcg@{ndcg_k}"] is not None
+                    else f"  - [{m_name:9s}] 최종 RMSE={clean_summary[m_name]['test_rmse']:.4f}"
+                )
+            print(f"  - 학습 기록   : {train_json}")
+            if not args.no_checkpoints:
+                print(f"  - 체크포인트  : {out_dir / 'checkpoints'}")
+            print("=" * 72)
+            return
+
+        # ------------------------------------------------------------------
+        # Step 2: 공격 유형 × 공격 크기 × 타겟 아이템별 비교 실행
+        # ------------------------------------------------------------------
+        summary_rows: List[Dict[str, object]] = []
+        cred_distributions_to_save: Dict[str, np.ndarray] = {}
+        compare_ckpt_path = out_dir / "compare_checkpoint.json"
+        completed_keys: set[Tuple[str, float, str]] = set()
+
+        if args.resume and compare_ckpt_path.exists():
+            try:
+                prev_ckpt = json.loads(compare_ckpt_path.read_text(encoding="utf-8"))
+                prev_epochs = int(prev_ckpt.get("epochs", -1))
+                prev_dataset = str(prev_ckpt.get("dataset", ""))
+                if prev_epochs == epochs and prev_dataset == dataset.name:
+                    summary_rows = list(prev_ckpt.get("summary_rows", []))
+                    for r in summary_rows:
+                        completed_keys.add(
+                            (str(r["attack_type"]), round(float(r["attack_size"]), 6), str(r["model"]))
+                        )
+                    npz_path = out_dir / "credibility_distributions.npz"
+                    if npz_path.exists():
+                        with np.load(npz_path) as data:
+                            for k in data.files:
+                                cred_distributions_to_save[k] = data[k]
+                    print(
+                        f"\n[Resume] 이전 비교 체크포인트 복원 완료: "
+                        f"{len(summary_rows)}개 행 로드 ({compare_ckpt_path})"
+                    )
+                else:
+                    print(
+                        f"\n[Resume] 기존 비교 체크포인트 설정 불일치 "
+                        f"(기존 epochs={prev_epochs}/dataset={prev_dataset} vs 현재 {epochs}/{dataset.name}) "
+                        f"— 공격 비교를 새로 실행합니다."
+                    )
+            except Exception as exc:
+                print(f"\n[경고] 비교 체크포인트 로드 실패({exc}) — 공격 비교를 새로 실행합니다.")
+
+        # 신뢰도 박스플롯(논문 Fig. 10)을 그릴 대표 공격 크기 선택 (보통 중간/최대값)
+        rep_attack_size = attack_sizes[-1]
+
+        pool = None
+        if num_workers > 1:
+            # 멀티워커 풀 생성 전에 메인 프로세스에서 Triton 커널 JIT 컴파일·자가검증을 1회 선행
+            if device.type == "cuda":
+                warmup_triton_koren_kernels(device, int(m_cfg["latent_dim"]), verbose=True)
+                torch.cuda.empty_cache()
+            mp_ctx = torch.multiprocessing.get_context("spawn")
+            pool = mp_ctx.Pool(
+                processes=num_workers,
+                initializer=_init_gpu_worker,
+                initargs=(
+                    dataset,
+                    clean_before_preds,
+                    list(args.models),
+                    m_cfg,
+                    c_cfg,
+                    e_cfg,
+                    epochs,
+                    seed,
+                    str(device),
+                    threads_per_worker,
+                ),
             )
 
-    # ------------------------------------------------------------------
-    # Step 2: 공격 유형 × 공격 크기 × 타겟 아이템별 비교 실행
-    # ------------------------------------------------------------------
-    summary_rows: List[Dict[str, object]] = []
-    cred_distributions_to_save: Dict[str, np.ndarray] = {}
-
-    # 신뢰도 박스플롯(논문 Fig. 10)을 그릴 대표 공격 크기 선택 (보통 중간/최대값)
-    rep_attack_size = attack_sizes[-1]
-
-    pool = None
-    if num_workers > 1:
-        # 멀티워커 풀 생성 전에 메인 프로세스에서 Triton 커널 JIT 컴파일·자가검증을 1회 선행
-        if device.type == "cuda":
-            warmup_triton_koren_kernels(device, int(m_cfg["latent_dim"]), verbose=True)
-            torch.cuda.empty_cache()
-        mp_ctx = torch.multiprocessing.get_context("spawn")
-        pool = mp_ctx.Pool(
-            processes=num_workers,
-            initializer=_init_gpu_worker,
-            initargs=(
-                dataset,
-                clean_before_preds,
-                list(args.models),
-                m_cfg,
-                c_cfg,
-                e_cfg,
-                epochs,
-                seed,
-                str(device),
-                threads_per_worker,
-            ),
-        )
-
-    step_idx = 0
-    try:
-        for atk_type in attack_types:
-            for atk_size in attack_sizes:
-                atk_t0 = time.time()
-                print(
-                    f"\n=== [Attack: {atk_type} | Size: {atk_size*100:.1f}% | Filler: {filler_size*100:.1f}%] ==="
-                )
-                per_model_trials: Dict[str, List[Dict[str, float]]] = {m: [] for m in args.models}
-
-                tasks = [
-                    (
-                        atk_type,
-                        atk_size,
-                        filler_size,
-                        t_idx,
-                        t_item,
-                        (atk_size == rep_attack_size and t_idx == 1),
-                    )
-                    for t_idx, t_item in enumerate(target_items, start=1)
-                ]
-
-                if pool is not None:
-                    results_list = pool.map(_worker_run_trial, tasks)
-                else:
-                    results_list = [
-                        _execute_single_target_trial(
-                            dataset=dataset,
-                            clean_before_preds=clean_before_preds,
-                            model_names=list(args.models),
-                            m_cfg=m_cfg,
-                            c_cfg=c_cfg,
-                            e_cfg=e_cfg,
-                            epochs=epochs,
-                            seed=seed,
-                            device=device,
-                            atk_type=t[0],
-                            atk_size=t[1],
-                            filler_size=t[2],
-                            t_idx=t[3],
-                            t_item=t[4],
-                            capture_cred=t[5],
+        step_idx = 0
+        try:
+            for atk_type in attack_types:
+                tracker.define_step_metric(f"compare/{atk_type}/*", f"compare/{atk_type}/attack_size_pct")
+                for atk_size in attack_sizes:
+                    size_key = round(float(atk_size), 6)
+                    if all((atk_type, size_key, m_name) in completed_keys for m_name in args.models):
+                        step_idx += 1
+                        print(
+                            f"\n=== [Resume 건너뜀: {atk_type} | Size: {atk_size*100:.1f}%] ==="
                         )
-                        for t in tasks
+                        continue
+
+                    atk_t0 = time.time()
+                    print(
+                        f"\n=== [Attack: {atk_type} | Size: {atk_size*100:.1f}% | Filler: {filler_size*100:.1f}%] ==="
+                    )
+                    per_model_trials: Dict[str, List[Dict[str, float]]] = {m: [] for m in args.models}
+
+                    tasks = [
+                        (
+                            atk_type,
+                            atk_size,
+                            filler_size,
+                            t_idx,
+                            t_item,
+                            (atk_size == rep_attack_size and t_idx == 1),
+                        )
+                        for t_idx, t_item in enumerate(target_items, start=1)
                     ]
 
-                results_list.sort(key=lambda item: item[0])
-                for _, trial_metrics, cred_payload in results_list:
-                    if cred_payload is not None:
-                        cred_arr, num_gen = cred_payload
-                        cred_distributions_to_save[f"{atk_type}_genuine"] = cred_arr[:num_gen]
-                        cred_distributions_to_save[f"{atk_type}_malicious"] = cred_arr[num_gen:]
-                        grp = summarize_credibility_by_group(cred_arr, num_gen)
-                        print(
-                            f"  [신뢰도 분포 예시] 정상 median={grp['genuine']['median']:.3f} "
-                            f"(mean={grp['genuine']['mean']:.3f}) vs "
-                            f"악성 median={grp['malicious']['median']:.3f} "
-                            f"(mean={grp['malicious']['mean']:.3f})"
-                        )
-                    for m_name in args.models:
-                        per_model_trials[m_name].append(trial_metrics[m_name])
+                    if pool is not None:
+                        results_list = pool.map(_worker_run_trial, tasks)
+                    else:
+                        results_list = [
+                            _execute_single_target_trial(
+                                dataset=dataset,
+                                clean_before_preds=clean_before_preds,
+                                model_names=list(args.models),
+                                m_cfg=m_cfg,
+                                c_cfg=c_cfg,
+                                e_cfg=e_cfg,
+                                epochs=epochs,
+                                seed=seed,
+                                device=device,
+                                atk_type=t[0],
+                                atk_size=t[1],
+                                filler_size=t[2],
+                                t_idx=t[3],
+                                t_item=t[4],
+                                capture_cred=t[5],
+                            )
+                            for t in tasks
+                        ]
 
-                # 타겟 아이템 평균 집계 및 출력
-                step_idx += 1
-                atk_elapsed_min = round((time.time() - atk_t0) / 60.0, 2)
-                for m_name in args.models:
-                    trials = per_model_trials[m_name]
-                    row = {
-                        "dataset": dataset.name,
-                        "attack_type": atk_type,
-                        "attack_size": atk_size,
-                        "filler_size": filler_size,
-                        "model": m_name,
-                        f"ndcg@{ndcg_k}": float(np.mean([r[f"ndcg@{ndcg_k}"] for r in trials])),
-                        "test_rmse": float(np.mean([r["test_rmse"] for r in trials])),
-                        "ps": float(np.mean([r["ps"] for r in trials])),
-                        f"hr@{hr_k}": float(np.mean([r[f"hr@{hr_k}"] for r in trials])),
-                        "start_time": start_time_str,
-                        "end_time": "",
-                        "config_elapsed_min": atk_elapsed_min,
-                        "total_elapsed_min": 0.0,
-                        **all_hyperparams,
+                    results_list.sort(key=lambda item: item[0])
+                    for _, trial_metrics, cred_payload in results_list:
+                        if cred_payload is not None:
+                            cred_arr, num_gen = cred_payload
+                            cred_distributions_to_save[f"{atk_type}_genuine"] = cred_arr[:num_gen]
+                            cred_distributions_to_save[f"{atk_type}_malicious"] = cred_arr[num_gen:]
+                            grp = summarize_credibility_by_group(cred_arr, num_gen)
+                            tracker.log_histogram(f"credibility/{atk_type}/genuine", cred_arr[:num_gen])
+                            tracker.log_histogram(f"credibility/{atk_type}/malicious", cred_arr[num_gen:])
+                            print(
+                                f"  [신뢰도 분포 예시] 정상 median={grp['genuine']['median']:.3f} "
+                                f"(mean={grp['genuine']['mean']:.3f}) vs "
+                                f"악성 median={grp['malicious']['median']:.3f} "
+                                f"(mean={grp['malicious']['mean']:.3f})"
+                            )
+                        for m_name in args.models:
+                            per_model_trials[m_name].append(trial_metrics[m_name])
+
+                    # 타겟 아이템 평균 집계 및 출력
+                    step_idx += 1
+                    atk_elapsed_min = round((time.time() - atk_t0) / 60.0, 2)
+                    wandb_compare_payload: Dict[str, Any] = {
+                        f"compare/{atk_type}/attack_size_pct": float(atk_size * 100.0),
                     }
-                    summary_rows.append(row)
-                    print(
-                        f"  [{m_name:14s}] NDCG@{ndcg_k}={row[f'ndcg@{ndcg_k}']:.4f} | "
-                        f"RMSE={row['test_rmse']:.4f} | PS={row['ps']:.4f} | "
-                        f"HR@{hr_k}={row[f'hr@{hr_k}']:.4f} | {atk_elapsed_min:.2f}min"
-                    )
-                    log_to_vessl(
+                    for m_name in args.models:
+                        trials = per_model_trials[m_name]
+                        row = {
+                            "dataset": dataset.name,
+                            "attack_type": atk_type,
+                            "attack_size": atk_size,
+                            "filler_size": filler_size,
+                            "model": m_name,
+                            f"ndcg@{ndcg_k}": float(np.mean([r[f"ndcg@{ndcg_k}"] for r in trials])),
+                            "test_rmse": float(np.mean([r["test_rmse"] for r in trials])),
+                            "ps": float(np.mean([r["ps"] for r in trials])),
+                            f"hr@{hr_k}": float(np.mean([r[f"hr@{hr_k}"] for r in trials])),
+                            "start_time": start_time_str,
+                            "end_time": "",
+                            "config_elapsed_min": atk_elapsed_min,
+                            "total_elapsed_min": 0.0,
+                            **all_hyperparams,
+                        }
+                        # 같은 키가 이미 있으면 교체해 중복 방지
+                        summary_rows = [
+                            r
+                            for r in summary_rows
+                            if not (
+                                str(r["attack_type"]) == atk_type
+                                and round(float(r["attack_size"]), 6) == size_key
+                                and str(r["model"]) == m_name
+                            )
+                        ]
+                        summary_rows.append(row)
+                        completed_keys.add((atk_type, size_key, m_name))
+                        print(
+                            f"  [{m_name:14s}] NDCG@{ndcg_k}={row[f'ndcg@{ndcg_k}']:.4f} | "
+                            f"RMSE={row['test_rmse']:.4f} | PS={row['ps']:.4f} | "
+                            f"HR@{hr_k}={row[f'hr@{hr_k}']:.4f} | {atk_elapsed_min:.2f}min"
+                        )
+                        wandb_compare_payload[f"compare/{atk_type}/{m_name}/ndcg@{ndcg_k}"] = row[
+                            f"ndcg@{ndcg_k}"
+                        ]
+                        wandb_compare_payload[f"compare/{atk_type}/{m_name}/test_rmse"] = row["test_rmse"]
+                        wandb_compare_payload[f"compare/{atk_type}/{m_name}/ps"] = row["ps"]
+                        wandb_compare_payload[f"compare/{atk_type}/{m_name}/hr@{hr_k}"] = row[f"hr@{hr_k}"]
+                        log_to_vessl(
+                            {
+                                f"{atk_type}/{m_name}/ndcg@{ndcg_k}": row[f"ndcg@{ndcg_k}"],
+                                f"{atk_type}/{m_name}/ps": row["ps"],
+                                f"{atk_type}/{m_name}/hr@{hr_k}": row[f"hr@{hr_k}"],
+                            },
+                            step=step_idx,
+                        )
+                    tracker.log(wandb_compare_payload)
+
+                    # 조합 완료마다 중간 결과 즉시 저장 (중단 시 --resume으로 이어 실행 가능)
+                    save_csv(summary_rows, out_dir / "summary.csv")
+                    save_json(
                         {
-                            f"{atk_type}/{m_name}/ndcg@{ndcg_k}": row[f"ndcg@{ndcg_k}"],
-                            f"{atk_type}/{m_name}/ps": row["ps"],
-                            f"{atk_type}/{m_name}/hr@{hr_k}": row[f"hr@{hr_k}"],
+                            "dataset": dataset.name,
+                            "epochs": epochs,
+                            "models": list(args.models),
+                            "summary_rows": summary_rows,
                         },
-                        step=step_idx,
+                        compare_ckpt_path,
                     )
+                    if cred_distributions_to_save:
+                        np.savez(out_dir / "credibility_distributions.npz", **cred_distributions_to_save)
+        finally:
+            if pool is not None:
+                pool.close()
+                pool.join()
+
+        # ------------------------------------------------------------------
+        # Step 3: 결과 저장 (CSV + JSON + 신뢰도 분포 NPZ)
+        # ------------------------------------------------------------------
+        end_time_str = datetime.datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S KST")
+        elapsed_sec = round(time.time() - t0, 2)
+        elapsed_min = round(elapsed_sec / 60.0, 2)
+        for row in summary_rows:
+            row["end_time"] = end_time_str
+            row["total_elapsed_min"] = elapsed_min
+
+        effective_cfg = {
+            **cfg,
+            "model": {**m_cfg, "epochs": epochs},
+            "attack": {
+                **a_cfg,
+                "types": attack_types,
+                "attack_sizes": attack_sizes,
+                "filler_size": filler_size,
+                "num_target_items": len(target_items),
+            },
+        }
+
+        csv_path = save_csv(summary_rows, out_dir / "summary.csv")
+        json_path = save_json(
+            {
+                "start_time": start_time_str,
+                "end_time": end_time_str,
+                "config": effective_cfg,
+                "hyperparameters": all_hyperparams,
+                "clean_summary": clean_summary,
+                "clean_history": clean_history,
+                "summary_rows": summary_rows,
+                "elapsed_seconds": elapsed_sec,
+                "elapsed_minutes": elapsed_min,
+            },
+            out_dir / "detailed_results.json",
+        )
+        if cred_distributions_to_save:
+            np.savez(out_dir / "credibility_distributions.npz", **cred_distributions_to_save)
+
+        print("\n" + "=" * 72)
+        print("[전체 비교 완료]")
+        print(f"  - 시작 시각   : {start_time_str}")
+        print(f"  - 종료 시각   : {end_time_str}")
+        print(f"  - 총 소요 시간: {elapsed_sec:.1f}초 ({elapsed_min:.2f}분)")
+        print(f"  - CSV 요약표  : {csv_path}")
+        print(f"  - JSON 상세   : {json_path}")
+        if not args.no_checkpoints:
+            print(f"  - 체크포인트  : {out_dir / 'checkpoints'}")
+        if cred_distributions_to_save:
+            print(f"  - 신뢰도 분포 : {out_dir / 'credibility_distributions.npz'}")
+        print("=" * 72)
     finally:
-        if pool is not None:
-            pool.close()
-            pool.join()
-
-    # ------------------------------------------------------------------
-    # Step 3: 결과 저장 (CSV + JSON + 신뢰도 분포 NPZ)
-    # ------------------------------------------------------------------
-    end_time_str = datetime.datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S KST")
-    elapsed_sec = round(time.time() - t0, 2)
-    elapsed_min = round(elapsed_sec / 60.0, 2)
-    for row in summary_rows:
-        row["end_time"] = end_time_str
-        row["total_elapsed_min"] = elapsed_min
-
-    effective_cfg = {
-        **cfg,
-        "model": {**m_cfg, "epochs": epochs},
-        "attack": {
-            **a_cfg,
-            "types": attack_types,
-            "attack_sizes": attack_sizes,
-            "filler_size": filler_size,
-            "num_target_items": len(target_items),
-        },
-    }
-
-    csv_path = save_csv(summary_rows, out_dir / "summary.csv")
-    json_path = save_json(
-        {
-            "start_time": start_time_str,
-            "end_time": end_time_str,
-            "config": effective_cfg,
-            "hyperparameters": all_hyperparams,
-            "clean_summary": clean_summary,
-            "summary_rows": summary_rows,
-            "elapsed_seconds": elapsed_sec,
-            "elapsed_minutes": elapsed_min,
-        },
-        out_dir / "detailed_results.json",
-    )
-    if cred_distributions_to_save:
-        np.savez(out_dir / "credibility_distributions.npz", **cred_distributions_to_save)
-
-    print("\n" + "=" * 72)
-    print("[전체 비교 완료]")
-    print(f"  - 시작 시각   : {start_time_str}")
-    print(f"  - 종료 시각   : {end_time_str}")
-    print(f"  - 총 소요 시간: {elapsed_sec:.1f}초 ({elapsed_min:.2f}분)")
-    print(f"  - CSV 요약표  : {csv_path}")
-    print(f"  - JSON 상세   : {json_path}")
-    if cred_distributions_to_save:
-        print(f"  - 신뢰도 분포 : {out_dir / 'credibility_distributions.npz'}")
-    print("=" * 72)
+        tracker.finish()
 
 
 if __name__ == "__main__":

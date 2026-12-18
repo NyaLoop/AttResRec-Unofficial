@@ -24,7 +24,8 @@ src/models/attresrec.py — AttResRec 모델 (CHL + CW-SGD, PyTorch GPU 구현)
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 import torch
@@ -300,6 +301,10 @@ def train_attresrec(
     verbose: bool = True,
     precomputed_csr: Optional[GPUUserItemCSR | csr_matrix] = None,
     num_user_groups: Optional[int] = None,
+    epoch_callback: Optional[
+        Callable[[int, nn.Module, GPUUserItemCSR, Dict[str, Any], List[Dict[str, Any]]], None]
+    ] = None,
+    resume_from: Optional[str | Path] = None,
 ) -> Dict[str, object]:
     """
     AttResRec (CHL + CW-SGD) 학습 함수.
@@ -334,6 +339,30 @@ def train_attresrec(
         user_csr = build_user_item_csr(user_train_items, num_items=num_items)
         gpu_csr = GPUUserItemCSR(user_csr, device)
 
+    start_epoch = 1
+    start_lr = float(lr)
+    initial_history: List[Dict[str, Any]] = []
+    if resume_from is not None:
+        from src.utils.tracking import load_model_checkpoint
+
+        ckpt = load_model_checkpoint(resume_from, model=model, device=device)
+        done_epoch = int(ckpt["epoch"])
+        start_epoch = done_epoch + 1
+        start_lr = float(ckpt.get("cur_lr", float(lr) * (float(lr_decay) ** done_epoch)))
+        initial_history = list(ckpt.get("history", []))
+        if verbose:
+            print(
+                f"  [{tag}] 체크포인트 복원: {resume_from} "
+                f"(완료 에폭={done_epoch}, 재개 LR={start_lr:.5f})"
+            )
+        if start_epoch > epochs:
+            if verbose:
+                print(
+                    f"  [{tag}] 이미 목표 에폭({epochs})까지 완료됨 "
+                    f"(체크포인트 에폭={done_epoch}) — 추가 학습을 건너뜁니다."
+                )
+            return {"model": model, "user_csr": gpu_csr, "history": initial_history}
+
     num_samples = len(train_ratings)
     do_clip = grad_clip is not None and grad_clip > 0
     clip_val = float(grad_clip) if do_clip else 0.0
@@ -360,7 +389,7 @@ def train_attresrec(
             num_users=num_users,
             num_items=num_items,
             latent_dim=latent_dim,
-            lr=lr,
+            lr=start_lr,
             lr_decay=lr_decay,
             reg_lambda=reg_lambda,
             epochs=epochs,
@@ -372,6 +401,9 @@ def train_attresrec(
             tag=tag,
             is_attresrec=True,
             max_rating=max_rating,
+            start_epoch=start_epoch,
+            initial_history=initial_history,
+            epoch_callback=epoch_callback,
         )
         return {"model": model, "user_csr": gpu_csr, "history": history}
 
@@ -379,20 +411,22 @@ def train_attresrec(
     u_tensor = torch.from_numpy(np.asarray(train_users, dtype=np.int64)).to(device)
     i_tensor = torch.from_numpy(np.asarray(train_items, dtype=np.int64)).to(device)
     r_tensor = torch.from_numpy(np.asarray(train_ratings, dtype=np.float32)).to(device)
-    history: List[Dict[str, float]] = []
+    history: List[Dict[str, Any]] = list(initial_history)
 
     params = list(model.parameters())
-    optimizer = _make_sgd_optimizer(params, lr=lr, device=device)
+    optimizer = _make_sgd_optimizer(params, lr=start_lr, device=device)
     scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=lr_decay)
 
-    for epoch in range(1, epochs + 1):
+    for epoch in range(start_epoch, epochs + 1):
         model.train()
         perm = torch.randperm(num_samples, device=device)
         u_shuf = u_tensor[perm]
         i_shuf = i_tensor[perm]
         r_shuf = r_tensor[perm]
 
-        log_this_epoch = verbose and (epoch == 1 or epoch % 5 == 0 or epoch == epochs)
+        log_this_epoch = (epoch_callback is not None) or (
+            verbose and (epoch == 1 or epoch % 5 == 0 or epoch == epochs)
+        )
         if log_this_epoch:
             total_sq_err = torch.zeros((), device=device)
             total_loss = torch.zeros((), device=device)
@@ -432,15 +466,26 @@ def train_attresrec(
                 total_sq_err = total_sq_err + errors.detach().pow(2).sum()
                 total_loss = total_loss + per_sample_obj.detach().sum()
 
+        epoch_lr = float(optimizer.param_groups[0]["lr"])
         scheduler.step()
         if log_this_epoch:
             train_rmse = float(np.sqrt(total_sq_err.item() / num_samples))
             avg_loss = float(total_loss.item() / num_samples)
-            history.append({"epoch": epoch, "loss": avg_loss, "train_rmse": train_rmse})
-            cur_lr = scheduler.get_last_lr()[0]
-            print(
-                f"  [{tag}] Epoch {epoch:02d}/{epochs} | "
-                f"Loss={avg_loss:.4f} | Train RMSE={train_rmse:.4f} | Next LR={cur_lr:.5f}"
-            )
+            next_lr = float(scheduler.get_last_lr()[0])
+            record: Dict[str, Any] = {
+                "epoch": epoch,
+                "loss": avg_loss,
+                "train_rmse": train_rmse,
+                "lr": epoch_lr,
+                "next_lr": next_lr,
+            }
+            history.append(record)
+            if epoch_callback is not None:
+                epoch_callback(epoch, model, gpu_csr, record, history)
+            elif verbose:
+                print(
+                    f"  [{tag}] Epoch {epoch:02d}/{epochs} | "
+                    f"Loss={avg_loss:.4f} | Train RMSE={train_rmse:.4f} | Next LR={next_lr:.5f}"
+                )
 
     return {"model": model, "user_csr": gpu_csr, "history": history}

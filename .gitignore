@@ -15,3 +15,6 @@ outputs/
 
 # 논문 파일
 AttResRec.pdf
+
+# 내 API 키랑 다 들어있음
+.env

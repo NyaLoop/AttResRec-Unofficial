@@ -54,7 +54,7 @@ def parse_args() -> argparse.Namespace:
         "--archive_dir",
         type=str,
         default=None,
-        help="스토리지(예: /data/figures)에 날짜·데이터셋별로 PNG만 별도 보관할 루트 디렉터리",
+        help="스토리지(예: /data/figures)에 날짜·데이터셋별로 Figure PNG와 summary.csv를 보관할 루트 디렉터리",
     )
     return parser.parse_args()
 
@@ -280,12 +280,12 @@ def _plot_credibility_boxplot(
     _attach_footer_and_save(fig, footer, save_path)
 
 
-def _archive_figures(
+def _archive_outputs(
     saved_paths: List[Path],
     archive_root: Path,
     dataset_name: str,
 ) -> Optional[Path]:
-    """생성된 Figure PNG 파일들만 스토리지에 <날짜>_<데이터셋>/<날짜>_<데이터셋>_<파일명>.png 형태로 보관합니다."""
+    """생성된 Figure PNG와 summary.csv를 스토리지에 <날짜>_<데이터셋>/<날짜>_<데이터셋>_<파일명> 형태로 보관합니다."""
     if not saved_paths:
         return None
     kst = datetime.timezone(datetime.timedelta(hours=9))
@@ -367,7 +367,8 @@ def main() -> None:
 
     if args.archive_dir and args.archive_dir.lower() != "none":
         ds_name = str(df["dataset"].iloc[0]) if ("dataset" in df.columns and not df.empty) else in_dir.name
-        _archive_figures(saved_paths, Path(args.archive_dir), ds_name)
+        archive_paths = [*saved_paths, csv_path]
+        _archive_outputs(archive_paths, Path(args.archive_dir), ds_name)
 
 
 if __name__ == "__main__":
