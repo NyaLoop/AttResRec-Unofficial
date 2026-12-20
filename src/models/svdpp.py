@@ -383,17 +383,15 @@ def _resolve_koren_num_groups(
 ) -> int:
     """
     Koren (2008) 유저 그룹 고속 알고리즘의 에폭당 분할 그룹 수(G)를 결정합니다.
-    - requested == 0 또는 do_clip == True: 기존 배치별 Autograd 경로 사용
+    - requested == 0 또는 do_clip == True: 기존 배치별 Autograd 폴백 경로 사용
     - requested is None (기본값):
-      · CUDA + nnz <= 30만 (ML-100K, Amazon 소규모): 0-sync full_bag 경로가 빠르므로 0 반환
-      · CUDA + nnz > 30만 (ML-1M, ML-25M, Amazon 대형 공격) 또는 CPU: Koren 유저 그룹 고속 경로 자동 활성화 (1× NNZ)
+      · 디바이스(CPU/CUDA) 및 데이터 크기(ML-100K ~ ML-25M)와 무관하게
+        모든 실험에서 동일한 Koren 유저 그룹 고속 경로(1× NNZ)로 통일 실행합니다.
     """
     if do_clip or num_users <= 0 or num_samples <= 0:
         return 0
     if requested is not None:
         return max(0, min(int(requested), num_users))
-    if device.type == "cuda" and nnz <= GPUUserItemCSR.CUDA_FULL_BAG_NNZ_LIMIT:
-        return 0
 
     target_group_ratings = max(batch_size * 16, 4096)
     auto_groups = (num_samples + target_group_ratings - 1) // target_group_ratings
@@ -860,7 +858,7 @@ def train_svdpp(
     half_reg = 0.5 * reg_lambda
     use_sum = loss_reduction == "sum"
 
-    # Koren (2008) 유저 그룹 분할 고속 경로 (CUDA nnz <= 30만은 0-sync full_bag, 중·대규모/CPU는 Koren)
+    # Koren (2008) 유저 그룹 분할 고속 경로로 전 데이터셋·디바이스 통일 (num_user_groups=0 지정 시 Autograd 폴백)
     koren_groups = _resolve_koren_num_groups(
         requested=num_user_groups,
         num_users=num_users,

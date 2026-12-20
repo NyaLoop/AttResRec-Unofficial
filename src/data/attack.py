@@ -170,17 +170,17 @@ def generate_push_attack(
 
         elif attack_type == "bandwagon":
             # 표준 Bandwagon Attack (논문 Section II-B, Mobasher et al. [32] / Burke et al. [29] 준용):
-            # - 소수의 최상위 인기 아이템(Selected items: 최대 5개)을 상위 5% 인기 풀에서 선택
+            # - 필러의 20% (최대 20개)를 상위 3% 인기 풀에서 무작위 선택(Selected items)
             # - 나머지 필러는 일반 아이템에서 무작위 선택(Random fillers)
             # - 모든 필러 평점은 각 아이템의 정규분포 N(r_bar_i, s_i)에서 샘플링
-            # → 논문 Fig. 10(c)처럼 악성 유저가 소수 인기 패턴에 걸쳐 δ_u 분산이 소폭 증가하되,
-            #   공격자끼리의 인위적 거대 클리크(FP-Growth 폭발)는 발생하지 않습니다.
-            n_selected = max(1, min(5, int(round(num_fillers * 0.10)), num_fillers))
+            # → 논문 Fig. 10(c)처럼 Bandwagon 악성 유저의 δ_u 분산이 Average/Random보다 뚜렷하게
+            #   넓어지되, 공격자끼리의 동일 거대 클리크(FP-Growth 조합 폭발)는 방지합니다.
+            n_selected = max(1, min(20, int(round(num_fillers * 0.20)), num_fillers))
             n_random = num_fillers - n_selected
 
             pop_pool_size = min(
                 len(popular_non_target),
-                max(n_selected * 5, int(round(num_items * 0.05))),
+                max(int(round(n_selected * 2.5)), int(round(num_items * 0.03))),
             )
             pop_pool = popular_non_target[:pop_pool_size]
             selected_items = rng.choice(pop_pool, size=n_selected, replace=False)
